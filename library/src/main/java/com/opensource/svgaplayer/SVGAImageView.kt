@@ -48,6 +48,7 @@ open class SVGAImageView @JvmOverloads constructor(
     var callback: SVGACallback? = null
 
     private var mAnimator: ValueAnimator? = null
+    private var retainedItem: SVGAVideoEntity? = null
     private var mItemClickAreaListener: SVGAClickAreaListener? = null
     private var mAntiAlias = true
     private var mAutoPlay = true
@@ -212,8 +213,8 @@ open class SVGAImageView @JvmOverloads constructor(
     fun clear() {
         getSVGADrawable()?.cleared = true
         getSVGADrawable()?.clear()
-        // 清除对 drawable 的引用
         setImageDrawable(null)
+        hold(null)
     }
 
     fun pauseAnimation() {
@@ -238,6 +239,8 @@ open class SVGAImageView @JvmOverloads constructor(
     }
 
     fun setVideoItem(videoItem: SVGAVideoEntity?, dynamicItem: SVGADynamicEntity?) {
+        val previousDrawable = getSVGADrawable()
+        hold(videoItem)
         if (videoItem == null) {
             setImageDrawable(null)
         } else {
@@ -245,6 +248,16 @@ open class SVGAImageView @JvmOverloads constructor(
             drawable.cleared = true
             setImageDrawable(drawable)
         }
+        if (previousDrawable != null && previousDrawable !== getSVGADrawable()) {
+            previousDrawable.clear()
+        }
+    }
+
+    private fun hold(videoItem: SVGAVideoEntity?) {
+        if (retainedItem === videoItem) return
+        val previous = retainedItem
+        retainedItem = if (videoItem?.retain() == true) videoItem else null
+        previous?.release()
     }
 
     fun stepToFrame(frame: Int, andPlay: Boolean) {
@@ -295,6 +308,17 @@ open class SVGAImageView @JvmOverloads constructor(
         stopAnimation(clearsAfterDetached)
         if (clearsAfterDetached) {
             clear()
+        } else {
+            hold(null)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val item = getSVGADrawable()?.videoItem
+        hold(item)
+        if (item != null && retainedItem == null) {
+            setImageDrawable(null)
         }
     }
 

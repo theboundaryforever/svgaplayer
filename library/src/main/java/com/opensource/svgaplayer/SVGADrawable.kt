@@ -93,16 +93,7 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
     }
 
     fun clear() {
-        videoItem.audioList.forEach { audio ->
-            audio.playID?.let {
-                if (SVGASoundManager.isInit()) {
-                    SVGASoundManager.stop(it)
-                } else {
-                    videoItem.soundPool?.stop(it)
-                }
-            }
-            audio.playID = null
-        }
-        videoItem.clear()
+        stop()
+        drawer.release()
     }
 }

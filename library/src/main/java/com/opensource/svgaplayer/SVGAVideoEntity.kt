@@ -7,6 +7,7 @@ import android.media.SoundPool
 import android.os.Build
 import com.opensource.svgaplayer.bitmap.SVGABitmapByteArrayDecoder
 import com.opensource.svgaplayer.bitmap.SVGABitmapFileDecoder
+import com.opensource.svgaplayer.bitmap.SVGABitmapPool
 import com.opensource.svgaplayer.entities.SVGAAudioEntity
 import com.opensource.svgaplayer.entities.SVGAVideoSpriteEntity
 import com.opensource.svgaplayer.proto.AudioEntity
@@ -14,11 +15,15 @@ import com.opensource.svgaplayer.proto.MovieEntity
 import com.opensource.svgaplayer.proto.MovieParams
 import com.opensource.svgaplayer.utils.SVGARect
 import com.opensource.svgaplayer.utils.log.LogUtils
+import okio.ByteString
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.charset.Charset
 import java.util.*
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.collections.ArrayList
 
 /**
@@ -50,6 +55,41 @@ class SVGAVideoEntity {
     private var mFrameWidth = 0
     private var mPlayCallback: SVGAParser.PlayCallback?=null
     private lateinit var mCallback: () -> Unit
+    private val refCount = AtomicInteger(0)
+    private val recycled = AtomicBoolean(false)
+
+    fun retain(): Boolean {
+        if (recycled.get()) return false
+        refCount.incrementAndGet()
+        if (recycled.get()) {
+            release()
+            return false
+        }
+        return true
+    }
+
+    fun release() {
+        while (true) {
+            val current = refCount.get()
+            if (current <= 0) return
+            if (refCount.compareAndSet(current, current - 1)) {
+                if (current == 1) recycleResources()
+                return
+            }
+        }
+    }
+
+    fun estimateSize(): Int = imageByteCount().coerceAtLeast(1)
+
+    fun imageByteCount(): Int {
+        var bytes = 0
+        imageMap.values.forEach { bitmap ->
+            if (!bitmap.isRecycled) {
+                bytes += bitmap.allocationByteCount
+            }
+        }
+        return bytes
+    }
 
     constructor(json: JSONObject, cacheDir: File) : this(json, cacheDir, 0, 0)
 
@@ -109,12 +149,17 @@ class SVGAVideoEntity {
         mCallback = callback
         mPlayCallback = playCallback
         if (movieItem == null) {
-            mCallback()
+            finishPrepare()
         } else {
             setupAudios(movieItem!!) {
-                mCallback()
+                finishPrepare()
             }
         }
+    }
+
+    private fun finishPrepare() {
+        movieItem = null
+        mCallback()
     }
 
     private fun parserImages(json: JSONObject) {
@@ -146,29 +191,51 @@ class SVGAVideoEntity {
     }
 
     private fun createBitmap(filePath: String): Bitmap? {
-        return SVGABitmapFileDecoder.decodeBitmapFrom(filePath, mFrameWidth, mFrameHeight)
+        val (reqWidth, reqHeight) = sampleRequest()
+        val config = if (fileHasAlpha(filePath)) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+        return SVGABitmapFileDecoder.decodeBitmapFrom(filePath, reqWidth, reqHeight, config)
+    }
+
+    private fun sampleRequest(): Pair<Int, Int> {
+        val sourceWidth = if (mFrameWidth > 0) mFrameWidth else videoSize.width.toInt()
+        val sourceHeight = if (mFrameHeight > 0) mFrameHeight else videoSize.height.toInt()
+        if (sourceWidth <= 0 || sourceHeight <= 0) return MAX_DECODE_SIDE to MAX_DECODE_SIDE
+        val longSide = maxOf(sourceWidth, sourceHeight)
+        if (longSide <= MAX_DECODE_SIDE) return sourceWidth to sourceHeight
+        val scale = MAX_DECODE_SIDE.toFloat() / longSide.toFloat()
+        return (sourceWidth * scale).toInt().coerceAtLeast(1) to (sourceHeight * scale).toInt().coerceAtLeast(1)
     }
 
     private fun parserImages(obj: MovieEntity) {
         obj.images?.entries?.forEach { entry ->
-            val byteArray = entry.value.toByteArray()
-            if (byteArray.count() < 4) {
-                return@forEach
-            }
-            val fileTag = byteArray.slice(IntRange(0, 3))
-            if (fileTag[0].toInt() == 73 && fileTag[1].toInt() == 68 && fileTag[2].toInt() == 51) {
+            val bytes = entry.value.toDecodeBytes()
+            if (bytes.size < 4 || isAudioBytes(bytes)) {
                 return@forEach
             }
             val filePath = generateBitmapFilePath(entry.value.utf8(), entry.key)
-            createBitmap(byteArray, filePath)?.let { bitmap ->
+            createBitmap(bytes, filePath)?.let { bitmap ->
                 imageMap[entry.key] = bitmap
             }
         }
     }
 
     private fun createBitmap(byteArray: ByteArray, filePath: String): Bitmap? {
-        val bitmap = SVGABitmapByteArrayDecoder.decodeBitmapFrom(byteArray, mFrameWidth, mFrameHeight)
+        val (reqWidth, reqHeight) = sampleRequest()
+        val config = if (imageHasAlpha(byteArray)) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+        val bitmap = SVGABitmapByteArrayDecoder.decodeBitmapFrom(byteArray, reqWidth, reqHeight, config)
         return bitmap ?: createBitmap(filePath)
+    }
+
+    private fun ByteString.toDecodeBytes(): ByteArray {
+        val buffer = asByteBuffer()
+        if (buffer.hasArray()) {
+            val array = buffer.array()
+            val start = buffer.arrayOffset() + buffer.position()
+            val length = buffer.remaining()
+            if (start == 0 && length == array.size) return array
+            return array.copyOfRange(start, start + length)
+        }
+        return toByteArray()
     }
 
     private fun resetSprites(json: JSONObject) {
@@ -286,19 +353,22 @@ class SVGAVideoEntity {
 
     private fun setupSoundPool(entity: MovieEntity, completionBlock: () -> Unit) {
         var soundLoaded = 0
-        if (SVGASoundManager.isInit()) {
-            soundCallback = object : SVGASoundManager.SVGASoundCallBack {
-                override fun onVolumeChange(value: Float) {
-                    SVGASoundManager.setVolume(value, this@SVGAVideoEntity)
-                }
+        if (!SVGASoundManager.isInit()) {
+            SVGASoundManager.init(SHARED_SOUND_STREAMS)
+        }
+        soundCallback = object : SVGASoundManager.SVGASoundCallBack {
+            override fun onVolumeChange(value: Float) {
+                SVGASoundManager.setVolume(value, this@SVGAVideoEntity)
+            }
 
-                override fun onComplete() {
-                    soundLoaded++
-                    if (soundLoaded >= entity.audios.count()) {
-                        completionBlock()
-                    }
+            override fun onComplete() {
+                soundLoaded++
+                if (soundLoaded >= entity.audios.count()) {
+                    completionBlock()
                 }
             }
+        }
+        if (SVGASoundManager.isInit()) {
             return
         }
         soundPool = generateSoundPool(entity)
@@ -331,8 +401,13 @@ class SVGAVideoEntity {
     }
 
     fun clear() {
+        release()
+    }
+
+    private fun recycleResources() {
+        if (!recycled.compareAndSet(false, true)) return
         if (SVGASoundManager.isInit()) {
-            this.audioList.forEach {
+            audioList.forEach {
                 it.soundID?.let { id -> SVGASoundManager.unload(id) }
             }
             soundCallback = null
@@ -341,7 +416,75 @@ class SVGAVideoEntity {
         soundPool = null
         audioList = emptyList()
         spriteList = emptyList()
+        movieItem = null
+        val bitmaps = imageMap.values.toList()
         imageMap.clear()
+        bitmaps.forEach { bitmap ->
+            if (!bitmap.isRecycled && !SVGABitmapPool.offer(bitmap)) {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    private fun isAudioBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 3) return false
+        val id3 = bytes[0].toInt() == 73 && bytes[1].toInt() == 68 && bytes[2].toInt() == 51
+        val mp3 = bytes[0].toInt() == -1 && bytes[1].toInt() == -5 && bytes[2].toInt() == -108
+        return id3 || mp3
+    }
+
+    private fun imageHasAlpha(bytes: ByteArray): Boolean {
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) return false
+        if (!isPng(bytes) || bytes.size < 26) return true
+        val colorType = bytes[25].toInt() and 0xFF
+        if (colorType == 4 || colorType == 6 || colorType == 3) return true
+        return pngHasTrns(bytes)
+    }
+
+    private fun fileHasAlpha(filePath: String): Boolean {
+        return try {
+            File(filePath).inputStream().use { input ->
+                val header = ByteArray(64 * 1024)
+                val read = input.read(header)
+                if (read <= 0) true else imageHasAlpha(header.copyOf(read))
+            }
+        } catch (error: Exception) {
+            true
+        }
+    }
+
+    private fun isPng(bytes: ByteArray): Boolean {
+        return bytes.size >= 8 &&
+            bytes[0] == 0x89.toByte() &&
+            bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() &&
+            bytes[3] == 0x47.toByte()
+    }
+
+    private fun pngHasTrns(bytes: ByteArray): Boolean {
+        var offset = 8
+        val limit = minOf(bytes.size, 64 * 1024)
+        while (offset + 8 <= limit) {
+            val length = readPngInt(bytes, offset)
+            if (length < 0 || offset + 8 + length > limit) return false
+            val type = String(bytes, offset + 4, 4, Charset.forName("US-ASCII"))
+            if (type == "tRNS") return true
+            if (type == "IDAT" || type == "IEND") return false
+            offset += 12 + length
+        }
+        return false
+    }
+
+    private fun readPngInt(bytes: ByteArray, offset: Int): Int {
+        return ((bytes[offset].toInt() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 3].toInt() and 0xFF)
+    }
+
+    private companion object {
+        private const val MAX_DECODE_SIDE = 720
+        private const val SHARED_SOUND_STREAMS = 4
     }
 }
 

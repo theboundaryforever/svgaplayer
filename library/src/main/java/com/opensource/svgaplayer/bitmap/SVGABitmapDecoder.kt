@@ -12,22 +12,34 @@ import android.graphics.BitmapFactory
  */
 internal abstract class SVGABitmapDecoder<T> {
 
-    fun decodeBitmapFrom(data: T, reqWidth: Int, reqHeight: Int): Bitmap? {
+    fun decodeBitmapFrom(
+        data: T,
+        reqWidth: Int,
+        reqHeight: Int,
+        config: Bitmap.Config = Bitmap.Config.ARGB_8888
+    ): Bitmap? {
         return BitmapFactory.Options().run {
-            // 如果期望的宽高是合法的, 则开启检测尺寸模式
-            inJustDecodeBounds = (reqWidth > 0 && reqHeight > 0)
-            inPreferredConfig = Bitmap.Config.RGB_565
-
-            val bitmap = onDecode(data, this)
-            if (!inJustDecodeBounds) {
-                return bitmap
+            inPreferredConfig = config
+            inMutable = true
+            val sample = reqWidth > 0 && reqHeight > 0
+            if (!sample) {
+                return onDecode(data, this)
             }
-
-            // Calculate inSampleSize
-            inSampleSize = BitmapSampleSizeCalculator.calculate(this, reqWidth, reqHeight)
-            // Decode bitmap with inSampleSize set
-            inJustDecodeBounds = false
+            inJustDecodeBounds = true
             onDecode(data, this)
+            inSampleSize = BitmapSampleSizeCalculator.calculate(this, reqWidth, reqHeight)
+            inJustDecodeBounds = false
+            inPreferredConfig = config
+            inMutable = true
+            val expectedWidth = (outWidth / inSampleSize).coerceAtLeast(1)
+            val expectedHeight = (outHeight / inSampleSize).coerceAtLeast(1)
+            inBitmap = SVGABitmapPool.obtain(expectedWidth, expectedHeight, config)
+            try {
+                onDecode(data, this)
+            } catch (error: IllegalArgumentException) {
+                inBitmap = null
+                onDecode(data, this)
+            }
         }
     }
 

@@ -591,14 +591,24 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         }
 
         fun shareMatteCanvas(width: Int, height: Int): Canvas {
-            if (shareMatteCanvas == null) {
+            val current = sharedMatteBitmap
+            if (current == null || current.width != width || current.height != height || current.isRecycled) {
+                if (current != null && !current.isRecycled) current.recycle()
                 sharedMatteBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ALPHA_8)
-//                shareMatteCanvas = Canvas(sharedMatteBitmap)
+                shareMatteCanvas = Canvas(sharedMatteBitmap!!)
             }
-//            val matteCanvas = shareMatteCanvas as Canvas
-//            matteCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-//            return matteCanvas
-            return Canvas(sharedMatteBitmap!!)
+            val matteCanvas = shareMatteCanvas ?: Canvas(sharedMatteBitmap!!)
+            shareMatteCanvas = matteCanvas
+            matteCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            return matteCanvas
+        }
+
+        fun release() {
+            sharedMatteBitmap?.let { bitmap ->
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
+            sharedMatteBitmap = null
+            shareMatteCanvas = null
         }
     }
 
@@ -625,6 +635,18 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
             return this.cache[shape]!!
         }
 
+        fun clear() {
+            cache.clear()
+        }
+
     }
 
+    fun release() {
+        drawTextCache.values.forEach { bitmap ->
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+        drawTextCache.clear()
+        pathCache.clear()
+        sharedValues.release()
+    }
 }
