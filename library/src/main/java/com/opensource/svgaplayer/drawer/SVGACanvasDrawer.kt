@@ -277,7 +277,7 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
         frameMatrix: Matrix
     ) {
         if (dynamicItem.isTextDirty) {
-            this.drawTextCache.clear()
+            recycleTextBitmaps()
             dynamicItem.isTextDirty = false
         }
         val imageKey = sprite.imageKey ?: return
@@ -642,11 +642,15 @@ internal class SVGACanvasDrawer(videoItem: SVGAVideoEntity, val dynamicItem: SVG
     }
 
     fun release() {
+        recycleTextBitmaps()
+        pathCache.clear()
+        sharedValues.release()
+    }
+
+    private fun recycleTextBitmaps() {
         drawTextCache.values.forEach { bitmap ->
             if (!bitmap.isRecycled) bitmap.recycle()
         }
         drawTextCache.clear()
-        pathCache.clear()
-        sharedValues.release()
     }
 }

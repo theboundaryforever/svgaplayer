@@ -25,6 +25,7 @@ import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.collections.ArrayList
+import kotlin.math.hypot
 
 /**
  * Created by PonyCui on 16/6/18.
@@ -50,6 +51,7 @@ class SVGAVideoEntity {
     internal var soundPool: SoundPool? = null
     private var soundCallback: SVGASoundManager.SVGASoundCallBack? = null
     internal var imageMap = HashMap<String, Bitmap>()
+    private var imageTargets = emptyMap<String, Pair<Int, Int>>()
     private var mCacheDir: File
     private var mFrameHeight = 0
     private var mFrameWidth = 0
@@ -99,6 +101,7 @@ class SVGAVideoEntity {
         mCacheDir = cacheDir
         val movieJsonObject = json.optJSONObject("movie") ?: return
         setupByJson(movieJsonObject)
+        resetSprites(json)
         try {
             parserImages(json)
         } catch (e: Exception) {
@@ -106,7 +109,6 @@ class SVGAVideoEntity {
         } catch (e: OutOfMemoryError) {
             e.printStackTrace()
         }
-        resetSprites(json)
     }
 
     private fun setupByJson(movieObject: JSONObject) {
@@ -125,8 +127,8 @@ class SVGAVideoEntity {
         this.mFrameWidth = frameWidth
         this.mFrameHeight = frameHeight
         this.mCacheDir = cacheDir
-        this.movieItem = entity
         entity.params?.let(this::setupByMovie)
+        resetSprites(entity)
         try {
             parserImages(entity)
         } catch (e: Exception) {
@@ -134,7 +136,7 @@ class SVGAVideoEntity {
         } catch (e: OutOfMemoryError) {
             e.printStackTrace()
         }
-        resetSprites(entity)
+        this.movieItem = withoutImageBytes(entity)
     }
 
     private fun setupByMovie(movieParams: MovieParams) {
@@ -165,16 +167,18 @@ class SVGAVideoEntity {
     private fun parserImages(json: JSONObject) {
         val imgJson = json.optJSONObject("images") ?: return
         imgJson.keys().forEach { imgKey ->
+            val request = decodeRequest(imgKey) ?: return@forEach
             val filePath = generateBitmapFilePath(imgJson[imgKey].toString(), imgKey)
             if (filePath.isEmpty()) {
                 return
             }
             val bitmapKey = imgKey.replace(".matte", "")
-            val bitmap = createBitmap(filePath)
+            val bitmap = createBitmap(filePath, request)
             if (bitmap != null) {
                 imageMap[bitmapKey] = bitmap
             }
         }
+        logImageMemory()
     }
 
     private fun generateBitmapFilePath(imgName: String, imgKey: String): String {
@@ -190,13 +194,12 @@ class SVGAVideoEntity {
         }
     }
 
-    private fun createBitmap(filePath: String): Bitmap? {
-        val (reqWidth, reqHeight) = sampleRequest()
+    private fun createBitmap(filePath: String, request: Pair<Int, Int>): Bitmap? {
         val config = if (fileHasAlpha(filePath)) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
-        return SVGABitmapFileDecoder.decodeBitmapFrom(filePath, reqWidth, reqHeight, config)
+        return SVGABitmapFileDecoder.decodeBitmapFrom(filePath, request.first, request.second, config)
     }
 
-    private fun sampleRequest(): Pair<Int, Int> {
+    private fun displaySize(): Pair<Int, Int> {
         val sourceWidth = if (mFrameWidth > 0) mFrameWidth else videoSize.width.toInt()
         val sourceHeight = if (mFrameHeight > 0) mFrameHeight else videoSize.height.toInt()
         if (sourceWidth <= 0 || sourceHeight <= 0) return MAX_DECODE_SIDE to MAX_DECODE_SIDE
@@ -206,24 +209,98 @@ class SVGAVideoEntity {
         return (sourceWidth * scale).toInt().coerceAtLeast(1) to (sourceHeight * scale).toInt().coerceAtLeast(1)
     }
 
+    private fun decodeRequest(imageKey: String): Pair<Int, Int>? {
+        if (imageTargets.isEmpty()) return displaySize()
+        return imageTargets[bitmapKey(imageKey)]
+    }
+
+    private fun bitmapKey(imageKey: String): String {
+        return if (imageKey.endsWith(".matte")) imageKey.substring(0, imageKey.length - 6) else imageKey
+    }
+
+    /**
+     * 按元素在画面上的最大像素解码。小图标不再按整页尺寸占用内存。
+     * 没有可用布局时返回空表，调用方退回整页尺寸。
+     */
+    private fun buildImageTargets(): Map<String, Pair<Int, Int>> {
+        val (viewWidth, viewHeight) = displaySize()
+        val canvasWidth = videoSize.width
+        val canvasHeight = videoSize.height
+        if (spriteList.isEmpty() || canvasWidth <= 0.0 || canvasHeight <= 0.0) return emptyMap()
+        val scaleX = viewWidth / canvasWidth
+        val scaleY = viewHeight / canvasHeight
+        val matrix = FloatArray(9)
+        val result = HashMap<String, Pair<Int, Int>>()
+        spriteList.forEach spriteLoop@{ sprite ->
+            val key = sprite.imageKey ?: return@spriteLoop
+            if (key.isEmpty()) return@spriteLoop
+            val storeKey = bitmapKey(key)
+            val isMatte = key.endsWith(".matte")
+            sprite.frames.forEach frameLoop@{ frame ->
+                if (!isMatte && frame.alpha <= 0.0) return@frameLoop
+                frame.transform.getValues(matrix)
+                val frameScaleX = hypot(matrix[0].toDouble(), matrix[3].toDouble())
+                val frameScaleY = hypot(matrix[1].toDouble(), matrix[4].toDouble())
+                val width = (frame.layout.width * frameScaleX * scaleX).toInt()
+                val height = (frame.layout.height * frameScaleY * scaleY).toInt()
+                if (width <= 0 || height <= 0) return@frameLoop
+                val targetWidth = width.coerceAtMost(viewWidth).coerceAtLeast(1)
+                val targetHeight = height.coerceAtMost(viewHeight).coerceAtLeast(1)
+                val previous = result[storeKey]
+                result[storeKey] = if (previous == null) {
+                    targetWidth to targetHeight
+                } else {
+                    maxOf(previous.first, targetWidth) to maxOf(previous.second, targetHeight)
+                }
+            }
+        }
+        return result
+    }
+
     private fun parserImages(obj: MovieEntity) {
         obj.images?.entries?.forEach { entry ->
+            val request = decodeRequest(entry.key) ?: return@forEach
             val bytes = entry.value.toDecodeBytes()
             if (bytes.size < 4 || isAudioBytes(bytes)) {
                 return@forEach
             }
             val filePath = generateBitmapFilePath(entry.value.utf8(), entry.key)
-            createBitmap(bytes, filePath)?.let { bitmap ->
+            createBitmap(bytes, filePath, request)?.let { bitmap ->
                 imageMap[entry.key] = bitmap
             }
         }
+        logImageMemory()
     }
 
-    private fun createBitmap(byteArray: ByteArray, filePath: String): Bitmap? {
-        val (reqWidth, reqHeight) = sampleRequest()
+    private fun createBitmap(byteArray: ByteArray, filePath: String, request: Pair<Int, Int>): Bitmap? {
         val config = if (imageHasAlpha(byteArray)) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
-        val bitmap = SVGABitmapByteArrayDecoder.decodeBitmapFrom(byteArray, reqWidth, reqHeight, config)
-        return bitmap ?: createBitmap(filePath)
+        val bitmap = SVGABitmapByteArrayDecoder.decodeBitmapFrom(byteArray, request.first, request.second, config)
+        return bitmap ?: createBitmap(filePath, request)
+    }
+
+    private fun withoutImageBytes(entity: MovieEntity): MovieEntity? {
+        val audios = entity.audios
+        if (audios.isNullOrEmpty()) return null
+        val audioImages = HashMap<String, ByteString>()
+        entity.images?.forEach { (key, value) ->
+            if (value.size >= 3 && isAudioPrefix(value)) {
+                audioImages[key] = value
+            }
+        }
+        return MovieEntity(entity.version, entity.params, audioImages, emptyList(), audios)
+    }
+
+    private fun isAudioPrefix(value: ByteString): Boolean {
+        val first = value[0].toInt()
+        val second = value[1].toInt()
+        val third = value[2].toInt()
+        val id3 = first == 73 && second == 68 && third == 51
+        val mp3 = first == -1 && second == -5 && third == -108
+        return id3 || mp3
+    }
+
+    private fun logImageMemory() {
+        LogUtils.info(TAG, "decoded images=${imageMap.size}, bitmapBytes=${imageByteCount()}")
     }
 
     private fun ByteString.toDecodeBytes(): ByteArray {
@@ -248,12 +325,14 @@ class SVGAVideoEntity {
             }
         }
         spriteList = mutableList.toList()
+        imageTargets = buildImageTargets()
     }
 
     private fun resetSprites(entity: MovieEntity) {
         spriteList = entity.sprites?.map {
             return@map SVGAVideoSpriteEntity(it)
         } ?: listOf()
+        imageTargets = buildImageTargets()
     }
 
     private fun setupAudios(entity: MovieEntity, completionBlock: () -> Unit) {
