@@ -13,6 +13,7 @@ import android.widget.ImageView
 import com.opensource.svgaplayer.utils.SVGARange
 import com.opensource.svgaplayer.utils.log.LogUtils
 import java.lang.ref.WeakReference
+import java.lang.reflect.Method
 import java.net.URL
 
 /**
@@ -161,17 +162,14 @@ open class SVGAImageView @JvmOverloads constructor(
         return drawable as? SVGADrawable
     }
 
-    @Suppress("UNNECESSARY_SAFE_CALL")
     private fun generateScale(): Double {
         var scale = 1.0
         try {
-            val animatorClass = Class.forName("android.animation.ValueAnimator") ?: return scale
-            val getMethod = animatorClass.getDeclaredMethod("getDurationScale") ?: return scale
-            scale = (getMethod.invoke(animatorClass) as Float).toDouble()
+            val getMethod = durationScaleGetter ?: return scale
+            scale = (getMethod.invoke(null) as Float).toDouble()
             if (scale == 0.0) {
-                val setMethod = animatorClass.getDeclaredMethod("setDurationScale",Float::class.java) ?: return scale
-                setMethod.isAccessible = true
-                setMethod.invoke(animatorClass,1.0f)
+                val setMethod = durationScaleSetter ?: return scale
+                setMethod.invoke(null, 1.0f)
                 scale = 1.0
                 LogUtils.info(TAG,
                         "The animation duration scale has been reset to" +
@@ -309,6 +307,7 @@ open class SVGAImageView @JvmOverloads constructor(
         if (clearsAfterDetached) {
             clear()
         } else {
+            getSVGADrawable()?.releaseDrawCaches()
             hold(null)
         }
     }
@@ -319,6 +318,26 @@ open class SVGAImageView @JvmOverloads constructor(
         hold(item)
         if (item != null && retainedItem == null) {
             setImageDrawable(null)
+        }
+    }
+
+    private companion object {
+        // 每次 startAnimation 都会用到，反射查找只做一次
+        private val durationScaleGetter: Method? by lazy {
+            try {
+                ValueAnimator::class.java.getDeclaredMethod("getDurationScale")
+            } catch (ignore: Exception) {
+                null
+            }
+        }
+
+        private val durationScaleSetter: Method? by lazy {
+            try {
+                ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.java)
+                    .apply { isAccessible = true }
+            } catch (ignore: Exception) {
+                null
+            }
         }
     }
 

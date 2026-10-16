@@ -1,5 +1,6 @@
 package com.opensource.svgaplayer.entities
 
+import com.opensource.svgaplayer.proto.FrameEntity
 import com.opensource.svgaplayer.proto.SpriteEntity
 import org.json.JSONObject
 
@@ -13,6 +14,12 @@ internal class SVGAVideoSpriteEntity {
     val matteKey: String?
 
     val frames: List<SVGAVideoSpriteFrameEntity>
+
+    /** imageKey 以 .matte 结尾，绘制时每帧都要判断，这里只算一次 */
+    val isMatte: Boolean
+
+    /** 去掉 .matte 后缀的位图 key */
+    val bitmapKey: String?
 
     constructor(obj: JSONObject) {
         this.imageKey = obj.optString("imageKey")
@@ -34,14 +41,17 @@ internal class SVGAVideoSpriteEntity {
             }
         }
         frames = mutableFrames.toList()
+        isMatte = imageKey?.endsWith(MATTE_SUFFIX) == true
+        bitmapKey = stripMatte(imageKey)
     }
 
     constructor(obj: SpriteEntity) {
         this.imageKey = obj.imageKey
         this.matteKey = obj.matteKey
         var lastFrame: SVGAVideoSpriteFrameEntity? = null
+        var lastObj: FrameEntity? = null
         frames = obj.frames?.map {
-            val frameItem = SVGAVideoSpriteFrameEntity(it)
+            val frameItem = SVGAVideoSpriteFrameEntity(it, lastObj, lastFrame)
             if (frameItem.shapes.isNotEmpty()) {
                 frameItem.shapes.first().let {
                     if (it.isKeep) {
@@ -52,9 +62,19 @@ internal class SVGAVideoSpriteEntity {
                 }
             }
             lastFrame = frameItem
+            lastObj = it
             return@map frameItem
         } ?: listOf()
-
+        isMatte = imageKey?.endsWith(MATTE_SUFFIX) == true
+        bitmapKey = stripMatte(imageKey)
     }
 
+    private fun stripMatte(key: String?): String? {
+        if (key == null || !key.endsWith(MATTE_SUFFIX)) return key
+        return key.substring(0, key.length - MATTE_SUFFIX.length)
+    }
+
+    private companion object {
+        private const val MATTE_SUFFIX = ".matte"
+    }
 }

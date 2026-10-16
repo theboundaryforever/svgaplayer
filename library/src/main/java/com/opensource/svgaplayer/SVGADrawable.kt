@@ -96,4 +96,11 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
         stop()
         drawer.release()
     }
+
+    /**
+     * 只释放绘制缓存（遮罩层、文字 Bitmap 等），动画仍可继续绘制。
+     */
+    internal fun releaseDrawCaches() {
+        drawer.release()
+    }
 }

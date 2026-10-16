@@ -41,4 +41,14 @@ internal object SVGABitmapPool {
             return true
         }
     }
+
+    fun clear() {
+        val drained = synchronized(pool) {
+            val list = pool.toList()
+            pool.clear()
+            bytes = 0
+            list
+        }
+        drained.forEach { if (!it.isRecycled) it.recycle() }
+    }
 }

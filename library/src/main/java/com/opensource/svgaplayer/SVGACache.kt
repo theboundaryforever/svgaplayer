@@ -17,13 +17,18 @@ object SVGACache {
 
     private const val TAG = "SVGACache"
     private var type: Type = Type.DEFAULT
+    // 目录确认存在后不再每次 exists()/mkdirs()，这些 getter 会在主线程的 decodeFromXxx 里调用
+    @Volatile
+    private var dirReady = false
+
     private var cacheDir: String = "/"
         get() {
-            if (field != "/") {
+            if (field != "/" && !dirReady) {
                 val dir = File(field)
                 if (!dir.exists()) {
                     dir.mkdirs()
                 }
+                dirReady = dir.exists()
             }
             return field
         }
@@ -36,8 +41,8 @@ object SVGACache {
     fun onCreate(context: Context?, type: Type) {
         if (isInitialized()) return
         context ?: return
+        dirReady = false
         cacheDir = "${context.cacheDir.absolutePath}/svga/"
-        File(cacheDir).takeIf { !it.exists() }?.mkdirs()
         this.type = type
     }
 
@@ -51,6 +56,7 @@ object SVGACache {
         }
         SVGAParser.threadPoolExecutor.execute {
             clearDir(cacheDir)
+            dirReady = false
             LogUtils.info(TAG, "Clear svga cache done!")
         }
     }
@@ -76,7 +82,8 @@ object SVGACache {
     }
 
     fun isInitialized(): Boolean {
-        return "/" != cacheDir && File(cacheDir).exists()
+        val dir = cacheDir
+        return "/" != dir && (dirReady || File(dir).exists())
     }
 
     fun isDefaultCache(): Boolean = type == Type.DEFAULT
@@ -95,12 +102,16 @@ object SVGACache {
         val messageDigest = MessageDigest.getInstance("MD5")
         messageDigest.update(str.toByteArray(charset("UTF-8")))
         val digest = messageDigest.digest()
-        var sb = ""
-        for (b in digest) {
-            sb += String.format("%02x", b)
+        val chars = CharArray(digest.size * 2)
+        digest.forEachIndexed { index, byte ->
+            val value = byte.toInt() and 0xFF
+            chars[index * 2] = HEX[value ushr 4]
+            chars[index * 2 + 1] = HEX[value and 0x0F]
         }
-        return sb
+        return String(chars)
     }
+
+    private val HEX = "0123456789abcdef".toCharArray()
 
     fun buildCacheKey(url: URL): String = buildCacheKey(url.toString())
 

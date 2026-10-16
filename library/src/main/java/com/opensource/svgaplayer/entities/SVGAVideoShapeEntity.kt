@@ -13,8 +13,6 @@ import java.util.*
  * Created by cuiminghui on 2017/2/22.
  */
 
-val sharedPath = Path()
-
 internal class SVGAVideoShapeEntity {
 
     enum class Type {
@@ -318,15 +316,27 @@ internal class SVGAVideoShapeEntity {
 
 
     fun buildPath() {
+        buildPath(null)
+    }
+
+    /**
+     * cache 以路径字符串为 key，同一动画里逐帧重复的 shape 共用一个 Path（绘制时只读）。
+     */
+    internal fun buildPath(cache: MutableMap<String, Path>?) {
         if (this.shapePath != null) {
             return
         }
-        sharedPath.reset()
         if (this.type == Type.shape) {
-            (this.args?.get("d") as? String)?.let {
-                SVGAPathEntity(it).buildPath(sharedPath)
+            val d = this.args?.get("d") as? String
+            this.shapePath = when {
+                d == null -> Path()
+                cache != null -> cache.getOrPut(d) { Path().also { SVGAPathEntity(d).buildPath(it) } }
+                else -> Path().also { SVGAPathEntity(d).buildPath(it) }
             }
-        } else if (this.type == Type.ellipse) {
+            return
+        }
+        val path = Path()
+        if (this.type == Type.ellipse) {
             val xv = this.args?.get("x") as? Number ?: return
             val yv = this.args?.get("y") as? Number ?: return
             val rxv = this.args?.get("radiusX") as? Number ?: return
@@ -335,7 +345,7 @@ internal class SVGAVideoShapeEntity {
             val y = yv.toFloat()
             val rx = rxv.toFloat()
             val ry = ryv.toFloat()
-            sharedPath.addOval(RectF(x - rx, y - ry, x + rx, y + ry), Path.Direction.CW)
+            path.addOval(RectF(x - rx, y - ry, x + rx, y + ry), Path.Direction.CW)
         } else if (this.type == Type.rect) {
             val xv = this.args?.get("x") as? Number ?: return
             val yv = this.args?.get("y") as? Number ?: return
@@ -347,10 +357,9 @@ internal class SVGAVideoShapeEntity {
             val width = wv.toFloat()
             val height = hv.toFloat()
             val cornerRadius = crv.toFloat()
-            sharedPath.addRoundRect(RectF(x, y, x + width, y + height), cornerRadius, cornerRadius, Path.Direction.CW)
+            path.addRoundRect(RectF(x, y, x + width, y + height), cornerRadius, cornerRadius, Path.Direction.CW)
         }
-        this.shapePath = Path()
-        this.shapePath?.set(sharedPath)
+        this.shapePath = path
     }
 
 }

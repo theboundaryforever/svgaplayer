@@ -22,28 +22,35 @@ open internal class SGVADrawer(val videoItem: SVGAVideoEntity) {
         val matteKey get() = _matteKey
         val imageKey get() = _imageKey
         val frameEntity get() = _frameEntity!!
+        internal var bitmapKey: String? = null
+        internal var isMatte = false
     }
 
+    private val frameSprites = ArrayList<SVGADrawerSprite>()
+
+    /**
+     * 返回的列表每帧复用，用完必须调用 releaseFrameSprites。
+     */
     internal fun requestFrameSprites(frameIndex: Int): List<SVGADrawerSprite> {
-        return videoItem.spriteList.mapNotNull {
-            if (frameIndex >= 0 && frameIndex < it.frames.size) {
-                it.imageKey?.let { imageKey ->
-                    if (!imageKey.endsWith(".matte") && it.frames[frameIndex].alpha <= 0.0) {
-                        return@mapNotNull null
-                    }
-                    return@mapNotNull (spritePool.acquire() ?: SVGADrawerSprite()).apply {
-                        _matteKey = it.matteKey
-                        _imageKey = it.imageKey
-                        _frameEntity = it.frames[frameIndex]
-                    }
-                }
-            }
-            return@mapNotNull null
+        frameSprites.clear()
+        videoItem.spriteList.forEach {
+            if (frameIndex < 0 || frameIndex >= it.frames.size) return@forEach
+            if (it.imageKey == null) return@forEach
+            if (!it.isMatte && it.frames[frameIndex].alpha <= 0.0) return@forEach
+            frameSprites.add((spritePool.acquire() ?: SVGADrawerSprite()).apply {
+                _matteKey = it.matteKey
+                _imageKey = it.imageKey
+                _frameEntity = it.frames[frameIndex]
+                bitmapKey = it.bitmapKey
+                isMatte = it.isMatte
+            })
         }
+        return frameSprites
     }
 
     internal fun releaseFrameSprites(sprites: List<SVGADrawerSprite>) {
         sprites.forEach { spritePool.release(it) }
+        if (sprites === frameSprites) frameSprites.clear()
     }
 
     open fun drawFrame(canvas : Canvas, frameIndex: Int, scaleType: ImageView.ScaleType) {

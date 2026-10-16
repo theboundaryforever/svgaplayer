@@ -3,6 +3,7 @@ package com.opensource.svgaplayer
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.os.Looper
 import android.text.BoringLayout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -45,20 +46,25 @@ class SVGADynamicEntity {
         this.dynamicImage.put(forKey, bitmap)
     }
 
-    fun setDynamicImage(url: String, forKey: String) {
-        val handler = android.os.Handler()
+    /**
+     * @param maxSide 解码后长边上限，网络图不再按原尺寸进内存
+     */
+    @JvmOverloads
+    fun setDynamicImage(url: String, forKey: String, maxSide: Int = DEFAULT_DYNAMIC_IMAGE_SIDE) {
+        val handler = android.os.Handler(Looper.getMainLooper())
         SVGAParser.threadPoolExecutor.execute {
             (URL(url).openConnection() as? HttpURLConnection)?.let {
                 try {
                     it.connectTimeout = 20 * 1000
                     it.requestMethod = "GET"
                     it.connect()
-                    it.inputStream.use { stream ->
-                        BitmapFactory.decodeStream(stream)?.let {
-                            handler.post { setDynamicImage(it, forKey) }
-                        }
+                    val bytes = it.inputStream.use { stream -> stream.readBytes() }
+                    decodeSampled(bytes, maxSide)?.let { bitmap ->
+                        handler.post { setDynamicImage(bitmap, forKey) }
                     }
                 } catch (e: Exception) {
+                    e.printStackTrace()
+                } catch (e: OutOfMemoryError) {
                     e.printStackTrace()
                 } finally {
                     try {
@@ -69,6 +75,20 @@ class SVGADynamicEntity {
                 }
             }
         }
+    }
+
+    private fun decodeSampled(bytes: ByteArray, maxSide: Int): Bitmap? {
+        val options = BitmapFactory.Options()
+        options.inJustDecodeBounds = true
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        var sampleSize = 1
+        if (maxSide > 0) {
+            val longSide = maxOf(options.outWidth, options.outHeight)
+            while (longSide / (sampleSize * 2) >= maxSide) sampleSize *= 2
+        }
+        options.inJustDecodeBounds = false
+        options.inSampleSize = sampleSize
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     }
 
     fun setDynamicText(text: String, textPaint: TextPaint, forKey: String) {
@@ -149,5 +169,9 @@ class SVGADynamicEntity {
         this.dynamicIClickArea.clear()
         this.mClickMap.clear()
         this.dynamicDrawerSized.clear()
+    }
+
+    private companion object {
+        private const val DEFAULT_DYNAMIC_IMAGE_SIDE = 720
     }
 }

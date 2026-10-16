@@ -9,7 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import android.view.View
-import com.opensource.svgaplayer.proto.MovieEntity
+import com.opensource.svgaplayer.bitmap.SVGABitmapPool
 import com.opensource.svgaplayer.utils.log.LogUtils
 import okhttp3.*
 import org.json.JSONObject
@@ -59,23 +59,6 @@ class SVGAParser(context: Context?) {
 
     interface PlayCallback {
         fun onPlay(file: List<File>)
-    }
-
-    // 缓存大小（字节）。低内存设备在 init 时降到 6MB。
-    private var memoryCacheMaxBytes = 12 * 1024 * 1024
-
-    private var memoryCache = newMemoryCache(memoryCacheMaxBytes)
-
-    private fun newMemoryCache(maxBytes: Int) = object : LruCache<String, SVGAVideoEntity>(maxBytes) {
-        override fun sizeOf(key: String, value: SVGAVideoEntity): Int {
-            return value.estimateSize().coerceAtMost(maxSize())
-        }
-
-        override fun entryRemoved(evicted: Boolean, key: String, oldValue: SVGAVideoEntity, newValue: SVGAVideoEntity?) {
-            if (oldValue !== newValue) {
-                oldValue.release()
-            }
-        }
     }
 
     private val fileLockMap = ConcurrentHashMap<String, Any>()
@@ -180,7 +163,7 @@ class SVGAParser(context: Context?) {
     var fileDownloader = FileDownloader()
 
     companion object {
-        private const val DECODE_THREADS = 2
+        private const val DECODE_THREADS = 1
         private val threadNum = AtomicInteger(0)
         internal val decodeQueue: PriorityBlockingQueue<DecodeTask> = PriorityBlockingQueue()
         private val decodeExecutor: ExecutorService = Executors.newFixedThreadPool(DECODE_THREADS) { runnable ->
@@ -188,6 +171,25 @@ class SVGAParser(context: Context?) {
         }
         internal var threadPoolExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "SVGA-Cache").apply { isDaemon = true }
+        }
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        // 所有 SVGAParser 实例共用一份缓存，否则每 new 一个 parser 就多一份上限。
+        // 低内存设备在 init 时降到 6MB。
+        @Volatile
+        private var memoryCache = newMemoryCache(12 * 1024 * 1024)
+
+        private fun newMemoryCache(maxBytes: Int) = object : LruCache<String, SVGAVideoEntity>(maxBytes) {
+            override fun sizeOf(key: String, value: SVGAVideoEntity): Int {
+                return value.estimateSize().coerceAtMost(maxSize())
+            }
+
+            override fun entryRemoved(evicted: Boolean, key: String, oldValue: SVGAVideoEntity, newValue: SVGAVideoEntity?) {
+                if (oldValue !== newValue) {
+                    oldValue.release()
+                }
+            }
         }
 
         private var mShareParser = SVGAParser(null)
@@ -201,7 +203,7 @@ class SVGAParser(context: Context?) {
                             task.owner.decodeFileFlow(task)
                         } catch (interrupted: InterruptedException) {
                             break
-                        } catch (error: Exception) {
+                        } catch (error: Throwable) {
                             LogUtils.error("SVGAParser", "decode loop error: ${error.message}")
                         }
                     }
@@ -235,7 +237,7 @@ class SVGAParser(context: Context?) {
     }
 
     // 限制并发解码（控制内存峰值）
-    private var decodeSemaphore = Semaphore(2)
+    private var decodeSemaphore = Semaphore(1)
 
     // 序列化 prepare 的 semaphore
     private val prepareSemaphore = Semaphore(1)
@@ -256,7 +258,7 @@ class SVGAParser(context: Context?) {
         val cacheKey = SVGACache.buildCacheKey(url.toString())
         val cacheFile = SVGACache.buildSvgaFile(cacheKey)
 
-        memoryCache.get(memoryKey(cacheKey, reqWidth, reqHeight))?.let {
+        cachedEntity(cacheKey, reqWidth, reqHeight)?.let {
             logD("Memory cache hit for URL: ${url.toString()}")
             postComplete(it, callback)
             return null
@@ -339,53 +341,63 @@ class SVGAParser(context: Context?) {
         }
         val cacheKey = SVGACache.buildCacheKey("file:///assets/$assetName")
 
-        memoryCache.get(memoryKey(cacheKey, reqWidth, reqHeight))?.let {
+        cachedEntity(cacheKey, reqWidth, reqHeight)?.let {
             logD("Memory cache hit for asset: $assetName")
             postComplete(it, callback)
             return null
         }
 
-        val cacheDir = SVGACache.buildCacheDir(cacheKey)
-        if (cacheDir.exists() && (File(cacheDir, "movie.binary").exists() || File(
-                cacheDir,
-                "movie.spec"
-            ).exists())
-        ) {
-            logD("Assets ZIP cache dir found, submitting decode from disk.")
-            submitDecodeTask(
-                File(cacheDir, "movie.binary"),
-                null,
-                cacheKey,
-                callback,
-                playCallback,
-                assetName,
-                if (visible) 10 else 0,
-                reqWidth = reqWidth,
-                reqHeight = reqHeight
-            )
-            return null
-        }
+        // exists() 和 assets.open 都是磁盘 IO，不放在调用方（通常是主线程）
+        runIo {
+            val cacheDir = SVGACache.buildCacheDir(cacheKey)
+            if (cacheDir.exists() && (File(cacheDir, "movie.binary").exists() || File(
+                    cacheDir,
+                    "movie.spec"
+                ).exists())
+            ) {
+                logD("Assets ZIP cache dir found, submitting decode from disk.")
+                submitDecodeTask(
+                    File(cacheDir, "movie.binary"),
+                    null,
+                    cacheKey,
+                    callback,
+                    playCallback,
+                    assetName,
+                    if (visible) 10 else 0,
+                    reqWidth = reqWidth,
+                    reqHeight = reqHeight
+                )
+                return@runIo
+            }
 
+            try {
+                val inputStream = context.assets.open(assetName).buffered()
+                logD("Assets stream opened and submitting decode task using stable InputStream path.")
+                submitDecodeTask(
+                    file = null,
+                    inputStream = inputStream,
+                    cacheKey = cacheKey,
+                    callback = callback,
+                    playCallback = playCallback,
+                    alias = assetName,
+                    priority = if (visible) 10 else 0,
+                    closeInputStream = true,
+                    reqWidth = reqWidth,
+                    reqHeight = reqHeight
+                )
+            } catch (e: Exception) {
+                logE("decodeFromAssets failed to open stream: ${e.message}")
+                postError(callback)
+            }
+        }
+        return null
+    }
+
+    private fun runIo(block: () -> Unit) {
         try {
-            val inputStream = context.assets.open(assetName).buffered()
-            logD("Assets stream opened and submitting decode task using stable InputStream path.")
-            submitDecodeTask(
-                file = null,
-                inputStream = inputStream,
-                cacheKey = cacheKey,
-                callback = callback,
-                playCallback = playCallback,
-                alias = assetName,
-                priority = if (visible) 10 else 0,
-                closeInputStream = true,
-                reqWidth = reqWidth,
-                reqHeight = reqHeight
-            )
-            return null
-        } catch (e: Exception) {
-            logE("decodeFromAssets failed to open stream: ${e.message}")
-            postError(callback)
-            return null
+            threadPoolExecutor.execute(block)
+        } catch (rejected: RejectedExecutionException) {
+            block()
         }
     }
 
@@ -413,7 +425,7 @@ class SVGAParser(context: Context?) {
         }
         logD("================ decode $alias from input stream ================")
 
-        memoryCache.get(memoryKey(cacheKey, reqWidth, reqHeight))?.let {
+        cachedEntity(cacheKey, reqWidth, reqHeight)?.let {
             logD("Memory cache hit for InputStream key: $cacheKey")
             postComplete(it, callback)
             return
@@ -492,6 +504,32 @@ class SVGAParser(context: Context?) {
     private fun memoryKey(cacheKey: String, width: Int, height: Int): String {
         if (width <= 0 || height <= 0) return cacheKey
         return "$cacheKey#$width" + "x$height"
+    }
+
+    /**
+     * 先找同尺寸；找不到时复用已解码的、不小于请求尺寸的同一份动画，避免同一文件按不同 View 尺寸各解一份。
+     */
+    private fun cachedEntity(cacheKey: String, width: Int, height: Int): SVGAVideoEntity? {
+        val cache = memoryCache
+        cache.get(memoryKey(cacheKey, width, height))?.let { if (!it.isReleased) return it }
+        if (width <= 0 || height <= 0) return null
+        val prefix = "$cacheKey#"
+        var bestKey: String? = null
+        var bestArea = Long.MAX_VALUE
+        cache.snapshot().keys.forEach { key ->
+            if (!key.startsWith(prefix)) return@forEach
+            val size = key.substring(prefix.length).split('x')
+            val cachedWidth = size.getOrNull(0)?.toIntOrNull() ?: return@forEach
+            val cachedHeight = size.getOrNull(1)?.toIntOrNull() ?: return@forEach
+            if (cachedWidth < width || cachedHeight < height) return@forEach
+            val area = cachedWidth.toLong() * cachedHeight
+            if (area < bestArea) {
+                bestArea = area
+                bestKey = key
+            }
+        }
+        val key = bestKey ?: return null
+        return cache.get(key)?.takeIf { !it.isReleased }
     }
 
     private fun submitDecodeTask(
@@ -593,7 +631,7 @@ class SVGAParser(context: Context?) {
                     prepareSemaphore.release()
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             logE("decodeFileFlow failed for ${task.cacheKey}: ${e.message}")
             task.file?.delete()
             postError(task.callback)
@@ -632,13 +670,9 @@ class SVGAParser(context: Context?) {
                 if (entry.name == "movie.binary") {
                     logD("Found movie.binary in ZIP for $cacheKey. Decoding stream directly...")
                     val limitedStream = LimitedInputStream(zip, maxFileSize)
-                    val videoEntity = BufferedInputStream(limitedStream).use { fis ->
-                        SVGAVideoEntity(
-                            MovieEntity.ADAPTER.decode(fis),
-                            cacheDir,
-                            task.reqWidth,
-                            task.reqHeight
-                        )
+                    val videoEntity = SVGAVideoEntity(cacheDir, task.reqWidth, task.reqHeight)
+                    BufferedInputStream(limitedStream).use { fis ->
+                        videoEntity.readBinary(fis)
                     }
                     logD("ZIP stream decoding complete for $cacheKey.")
                     return videoEntity
@@ -657,16 +691,12 @@ class SVGAParser(context: Context?) {
     private fun decodeInflaterStream(input: InputStream, task: DecodeTask): SVGAVideoEntity {
         logD("decodeInflaterStream started for ${task.cacheKey}.")
         val cacheDir = SVGACache.buildCacheDir(task.cacheKey)
+        val entity = SVGAVideoEntity(cacheDir, task.reqWidth, task.reqHeight)
         InflaterInputStream(BufferedInputStream(input)).use { inflater ->
-            val entity = SVGAVideoEntity(
-                MovieEntity.ADAPTER.decode(inflater),
-                cacheDir,
-                task.reqWidth,
-                task.reqHeight
-            )
-            logD("Inflater decode complete for ${task.cacheKey}.")
-            return entity
+            entity.readBinary(inflater)
         }
+        logD("Inflater decode complete for ${task.cacheKey}.")
+        return entity
     }
 
     private fun decodeFromDisk(cacheDir: File, reqWidth: Int, reqHeight: Int): SVGAVideoEntity {
@@ -674,9 +704,9 @@ class SVGAParser(context: Context?) {
         val binaryFile = File(cacheDir, "movie.binary")
         if (binaryFile.exists()) {
             logD("Found movie.binary, decoding...")
-            return binaryFile.inputStream().buffered().use {
-                SVGAVideoEntity(MovieEntity.ADAPTER.decode(it), cacheDir, reqWidth, reqHeight)
-            }
+            val entity = SVGAVideoEntity(cacheDir, reqWidth, reqHeight)
+            binaryFile.inputStream().buffered().use { entity.readBinary(it) }
+            return entity
         }
         val specFile = File(cacheDir, "movie.spec")
         logD("Found movie.spec, decoding...")
@@ -690,11 +720,11 @@ class SVGAParser(context: Context?) {
     }
 
     private fun postComplete(video: SVGAVideoEntity, callback: ParseCompletion?) {
-        Handler(Looper.getMainLooper()).post { callback?.onComplete(video) }
+        mainHandler.post { callback?.onComplete(video) }
     }
 
     private fun postError(callback: ParseCompletion?) {
-        Handler(Looper.getMainLooper()).post { callback?.onError() }
+        mainHandler.post { callback?.onError() }
     }
 
     private fun isZipFile(bytes: ByteArray): Boolean {
@@ -752,6 +782,7 @@ class SVGAParser(context: Context?) {
     fun clearMemoryCache() {
         logD("Clearing memory cache.")
         memoryCache.evictAll()
+        SVGABitmapPool.clear()
     }
 
     /**
@@ -762,6 +793,7 @@ class SVGAParser(context: Context?) {
         val dropCache = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        SVGABitmapPool.clear()
         if (dropCache) {
             memoryCache.evictAll()
         }
@@ -808,16 +840,17 @@ class SVGAParser(context: Context?) {
      */
     fun setMemoryCacheSize(bytes: Int) {
         if (bytes <= 0) return
-        memoryCacheMaxBytes = bytes
-        val next = newMemoryCache(bytes)
-        val snapshot = memoryCache.snapshot()
-        val previous = memoryCache
-        memoryCache = next
-        snapshot.forEach { (key, value) ->
-            value.retain()
-            next.put(key, value)
+        synchronized(SVGAParser::class.java) {
+            val previous = memoryCache
+            if (previous.maxSize() == bytes) return
+            val next = newMemoryCache(bytes)
+            val snapshot = previous.snapshot()
+            memoryCache = next
+            snapshot.forEach { (key, value) ->
+                if (value.retain()) next.put(key, value)
+            }
+            previous.evictAll()
         }
-        previous.evictAll()
         logD("setMemoryCacheSize: $bytes")
     }
 

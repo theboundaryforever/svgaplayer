@@ -8,31 +8,49 @@ private val VALID_METHODS: Set<String> = setOf("M", "L", "H", "V", "C", "S", "Q"
 
 class SVGAPathEntity(originValue: String) {
 
-    private val replacedValue: String = if (originValue.contains(",")) originValue.replace(",", " ") else originValue
+    // 生成 Path 后置空，每帧的遮罩路径字符串不再常驻
+    private var replacedValue: String? = if (originValue.contains(",")) originValue.replace(",", " ") else originValue
 
+    @Volatile
     private var cachedPath: Path? = null
 
     fun buildPath(toPath: Path) {
-        cachedPath?.let {
-            toPath.set(it)
-            return
-        }
-        val cachedPath = Path()
-        val segments = StringTokenizer(this.replacedValue, "MLHVCSQRAZmlhvcsqraz", true)
+        toPath.set(obtainPath(null))
+    }
+
+    /**
+     * 在解码线程预先生成，首轮播放不再在主线程解析字符串。
+     * 同一份动画里相同的路径字符串共用一个 Path，绘制时只读。
+     */
+    internal fun prepare(cache: MutableMap<String, Path>?) {
+        obtainPath(cache)
+    }
+
+    private fun obtainPath(cache: MutableMap<String, Path>?): Path {
+        cachedPath?.let { return it }
+        val value = replacedValue ?: ""
+        val path = cache?.getOrPut(value) { parse(value) } ?: parse(value)
+        cachedPath = path
+        replacedValue = null
+        return path
+    }
+
+    private fun parse(value: String): Path {
+        val path = Path()
+        val segments = StringTokenizer(value, "MLHVCSQRAZmlhvcsqraz", true)
         var currentMethod = ""
         while (segments.hasMoreTokens()) {
             val segment = segments.nextToken()
             if (segment.isEmpty()) { continue }
             if (VALID_METHODS.contains(segment)) {
                 currentMethod = segment
-                if (currentMethod == "Z" || currentMethod == "z") { operate(cachedPath, currentMethod, StringTokenizer("", "")) }
+                if (currentMethod == "Z" || currentMethod == "z") { operate(path, currentMethod, StringTokenizer("", "")) }
             }
             else {
-                operate(cachedPath, currentMethod, StringTokenizer(segment, " "))
+                operate(path, currentMethod, StringTokenizer(segment, " "))
             }
         }
-        this.cachedPath = cachedPath
-        toPath.set(cachedPath)
+        return path
     }
 
     private fun operate(finalPath: Path, method: String, args: StringTokenizer) {

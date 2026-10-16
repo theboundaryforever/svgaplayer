@@ -1,6 +1,7 @@
 package com.opensource.svgaplayer
 
 import android.graphics.Bitmap
+import android.graphics.Path
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.SoundPool
@@ -9,16 +10,26 @@ import com.opensource.svgaplayer.bitmap.SVGABitmapByteArrayDecoder
 import com.opensource.svgaplayer.bitmap.SVGABitmapFileDecoder
 import com.opensource.svgaplayer.bitmap.SVGABitmapPool
 import com.opensource.svgaplayer.entities.SVGAAudioEntity
+import com.opensource.svgaplayer.entities.SVGAPathEntity
+import com.opensource.svgaplayer.entities.SVGAVideoShapeEntity
 import com.opensource.svgaplayer.entities.SVGAVideoSpriteEntity
 import com.opensource.svgaplayer.proto.AudioEntity
 import com.opensource.svgaplayer.proto.MovieEntity
 import com.opensource.svgaplayer.proto.MovieParams
+import com.opensource.svgaplayer.proto.SpriteEntity
+import com.squareup.wire.ProtoAdapter
+import com.squareup.wire.ProtoReader
+import okio.buffer
+import okio.source
 import com.opensource.svgaplayer.utils.SVGARect
 import com.opensource.svgaplayer.utils.log.LogUtils
 import okio.ByteString
 import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.io.FileOutputStream
 import java.nio.charset.Charset
 import java.util.*
@@ -26,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.collections.ArrayList
 import kotlin.math.hypot
+import kotlin.math.sqrt
 
 /**
  * Created by PonyCui on 16/6/18.
@@ -52,6 +64,7 @@ class SVGAVideoEntity {
     private var soundCallback: SVGASoundManager.SVGASoundCallBack? = null
     internal var imageMap = HashMap<String, Bitmap>()
     private var imageTargets = emptyMap<String, Pair<Int, Int>>()
+    private var budgetedDisplaySize: Pair<Int, Int>? = null
     private var mCacheDir: File
     private var mFrameHeight = 0
     private var mFrameWidth = 0
@@ -81,13 +94,54 @@ class SVGAVideoEntity {
         }
     }
 
-    fun estimateSize(): Int = imageByteCount().coerceAtLeast(1)
+    private val cachedEstimate = AtomicInteger(-1)
+
+    /**
+     * 第一次测量后固定。LruCache.sizeOf 若随后因 Bitmap 回收变小，
+     * trimToSize 会抛 sizeOf() is reporting inconsistent results。
+     */
+    fun estimateSize(): Int {
+        val existing = cachedEstimate.get()
+        if (existing > 0) return existing
+        val measured = (imageByteCount().toLong() + frameDataBytes())
+            .coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+        return if (cachedEstimate.compareAndSet(-1, measured)) {
+            measured
+        } else {
+            cachedEstimate.get().coerceAtLeast(1)
+        }
+    }
 
     fun imageByteCount(): Int {
-        var bytes = 0
+        var bytes = 0L
+        val seen = HashSet<Bitmap>()
         imageMap.values.forEach { bitmap ->
-            if (!bitmap.isRecycled) {
-                bytes += bitmap.allocationByteCount
+            if (seen.add(bitmap) && !bitmap.isRecycled) {
+                bytes += bitmap.allocationByteCount.toLong()
+            }
+        }
+        return bytes.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    internal val isReleased: Boolean
+        get() = recycled.get()
+
+    /**
+     * 帧数据不在 Bitmap 里，但每帧都有 Matrix、布局、shape 和遮罩 Path（含 native 内存）。
+     * 不计入的话纯矢量或长动画在 LruCache 里只算 1 字节，缓存实际没有上限。
+     */
+    private fun frameDataBytes(): Long {
+        var bytes = 0L
+        spriteList.forEach { sprite ->
+            var lastShapes: List<SVGAVideoShapeEntity>? = null
+            var lastMask: SVGAPathEntity? = null
+            sprite.frames.forEach { frame ->
+                bytes += FRAME_BYTES
+                val mask = frame.maskPath
+                if (mask != null && mask !== lastMask) bytes += PATH_BYTES
+                if (frame.shapes !== lastShapes) bytes += frame.shapes.size * SHAPE_BYTES
+                lastShapes = frame.shapes
+                lastMask = mask
             }
         }
         return bytes
@@ -109,6 +163,154 @@ class SVGAVideoEntity {
         } catch (e: OutOfMemoryError) {
             e.printStackTrace()
         }
+    }
+
+    internal constructor(cacheDir: File, frameWidth: Int, frameHeight: Int) : this(JSONObject(), cacheDir, frameWidth, frameHeight)
+
+    /**
+     * 按 protobuf 字段往前读。图片读到一张就写进临时文件，不把整包 PNG 留在堆里。
+     * 精灵也是读完一个就转成播放数据，不保留第二份 MovieEntity。
+     */
+    internal fun readBinary(input: InputStream) {
+        mCacheDir.mkdirs()
+        mCacheDir.listFiles()?.forEach { file ->
+            if (file.name.startsWith(SPILL_PREFIX)) file.delete()
+        }
+        val spilled = ArrayList<PendingImage>()
+        val sprites = ArrayList<SVGAVideoSpriteEntity>()
+        val audios = ArrayList<AudioEntity>()
+        var version: String? = null
+        var params: MovieParams? = null
+        var imageIndex = 0
+        var inMemoryBytes = 0L
+        try {
+            input.source().buffer().use { source ->
+                val reader = ProtoReader(source)
+                val imageAdapter = ProtoAdapter.newMapAdapter(ProtoAdapter.STRING, ProtoAdapter.BYTES)
+                val token = reader.beginMessage()
+                while (true) {
+                    when (val tag = reader.nextTag()) {
+                        -1 -> break
+                        1 -> version = ProtoAdapter.STRING.decode(reader)
+                        2 -> params = MovieParams.ADAPTER.decode(reader)
+                        3 -> {
+                            val decoded = imageAdapter.decode(reader)
+                            for ((key, value) in decoded) {
+                                if (value.size >= 3 && isAudioPrefix(value)) {
+                                    val audioFile = SVGACache.buildAudioFile(key)
+                                    if (!audioFile.exists()) writeByteString(audioFile, value)
+                                } else if (value.size >= 4) {
+                                    // 总量不大时留在内存里，省掉一次写盘和三次读盘；超过上限的才落盘
+                                    if (inMemoryBytes + value.size <= IN_MEMORY_IMAGE_LIMIT) {
+                                        inMemoryBytes += value.size
+                                        spilled.add(PendingImage(key, value.toByteArray(), null))
+                                    } else {
+                                        val file = File(mCacheDir, "$SPILL_PREFIX$imageIndex.bin")
+                                        imageIndex++
+                                        writeByteString(file, value)
+                                        spilled.add(PendingImage(key, null, file))
+                                    }
+                                }
+                            }
+                        }
+                        4 -> sprites.add(SVGAVideoSpriteEntity(SpriteEntity.ADAPTER.decode(reader)))
+                        5 -> audios.add(AudioEntity.ADAPTER.decode(reader))
+                        else -> reader.skip()
+                    }
+                }
+                reader.endMessage(token)
+            }
+            params?.let(this::setupByMovie)
+            spriteList = sprites
+            prebuildPaths()
+            imageTargets = buildImageTargets()
+            applyBitmapBudget()
+            if (imageTargets.isEmpty() && spilled.size > 1) {
+                val (width, height) = displaySize()
+                val estimated = width.toLong() * height * 4L * spilled.size
+                if (estimated > BITMAP_BUDGET) {
+                    val scale = sqrt(BITMAP_BUDGET.toDouble() / estimated.toDouble())
+                    budgetedDisplaySize = (width * scale).toInt().coerceAtLeast(1) to
+                        (height * scale).toInt().coerceAtLeast(1)
+                    LogUtils.info(TAG, "bitmap budget estimated=$estimated cap=$BITMAP_BUDGET scale=$scale")
+                }
+            }
+            movieItem = if (audios.isEmpty()) {
+                null
+            } else {
+                MovieEntity(version, params, emptyMap(), emptyList(), audios)
+            }
+            spilled.forEach { pending ->
+                try {
+                    val request = decodeRequest(pending.key) ?: return@forEach
+                    decodePending(pending, request)?.let { bitmap ->
+                        imageMap[pending.key] = bitmap
+                        val stripped = bitmapKey(pending.key)
+                        if (stripped != pending.key) imageMap[stripped] = bitmap
+                    }
+                } finally {
+                    pending.release()
+                }
+            }
+        } finally {
+            spilled.forEach { it.release() }
+        }
+        logImageMemory()
+    }
+
+    private class PendingImage(val key: String, var bytes: ByteArray?, val file: File?) {
+        fun release() {
+            bytes = null
+            file?.delete()
+        }
+    }
+
+    /**
+     * OOM 时先清掉复用池再按一半尺寸重试，仍失败就跳过这张图，不让错误逃出解码线程。
+     */
+    private fun decodePending(pending: PendingImage, request: Pair<Int, Int>): Bitmap? {
+        val decode = { size: Pair<Int, Int> ->
+            val bytes = pending.bytes
+            when {
+                bytes != null -> createBitmap(bytes, size)
+                pending.file != null -> createBitmap(pending.file.absolutePath, size)
+                else -> null
+            }
+        }
+        return try {
+            decode(request)
+        } catch (error: OutOfMemoryError) {
+            SVGABitmapPool.clear()
+            LogUtils.error(TAG, "decode OOM, retry at half size: ${request.first}x${request.second}")
+            try {
+                decode((request.first / 2).coerceAtLeast(1) to (request.second / 2).coerceAtLeast(1))
+            } catch (retryError: OutOfMemoryError) {
+                LogUtils.error(TAG, "decode OOM again, skip image")
+                null
+            }
+        }
+    }
+
+    private fun createBitmap(bytes: ByteArray, request: Pair<Int, Int>): Bitmap? {
+        val config = if (imageHasAlpha(bytes)) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+        return SVGABitmapByteArrayDecoder.decodeBitmapFrom(bytes, request.first, request.second, config)
+    }
+
+    /**
+     * 解码线程里把所有 shape 和遮罩的 Path 预先生成好，首轮播放不再在主线程解析路径字符串。
+     */
+    private fun prebuildPaths() {
+        val cache = HashMap<String, Path>()
+        spriteList.forEach { sprite ->
+            sprite.frames.forEach { frame ->
+                frame.maskPath?.prepare(cache)
+                frame.shapes.forEach { it.buildPath(cache) }
+            }
+        }
+    }
+
+    private fun writeByteString(file: File, value: ByteString) {
+        FileOutputStream(file).use { value.write(it) }
     }
 
     private fun setupByJson(movieObject: JSONObject) {
@@ -210,7 +412,7 @@ class SVGAVideoEntity {
     }
 
     private fun decodeRequest(imageKey: String): Pair<Int, Int>? {
-        if (imageTargets.isEmpty()) return displaySize()
+        if (imageTargets.isEmpty()) return budgetedDisplaySize ?: displaySize()
         return imageTargets[bitmapKey(imageKey)]
     }
 
@@ -255,6 +457,23 @@ class SVGAVideoEntity {
             }
         }
         return result
+    }
+
+    private fun applyBitmapBudget() {
+        if (imageTargets.isEmpty()) return
+        var bytes = 0L
+        imageTargets.values.forEach { (width, height) ->
+            bytes += width.toLong() * height * 4L
+        }
+        if (bytes <= BITMAP_BUDGET || bytes <= 0L) {
+            LogUtils.info(TAG, "bitmap budget estimated=$bytes cap=$BITMAP_BUDGET")
+            return
+        }
+        val scale = sqrt(BITMAP_BUDGET.toDouble() / bytes.toDouble())
+        imageTargets = imageTargets.mapValues { (_, size) ->
+            (size.first * scale).toInt().coerceAtLeast(1) to (size.second * scale).toInt().coerceAtLeast(1)
+        }
+        LogUtils.info(TAG, "bitmap budget estimated=$bytes cap=$BITMAP_BUDGET scale=$scale")
     }
 
     private fun parserImages(obj: MovieEntity) {
@@ -325,14 +544,18 @@ class SVGAVideoEntity {
             }
         }
         spriteList = mutableList.toList()
+        prebuildPaths()
         imageTargets = buildImageTargets()
+        applyBitmapBudget()
     }
 
     private fun resetSprites(entity: MovieEntity) {
         spriteList = entity.sprites?.map {
             return@map SVGAVideoSpriteEntity(it)
         } ?: listOf()
+        prebuildPaths()
         imageTargets = buildImageTargets()
+        applyBitmapBudget()
     }
 
     private fun setupAudios(entity: MovieEntity, completionBlock: () -> Unit) {
@@ -392,13 +615,19 @@ class SVGAVideoEntity {
 
     private fun generateAudioFile(audioCache: File, value: ByteArray): File {
         audioCache.createNewFile()
-        FileOutputStream(audioCache).write(value)
+        FileOutputStream(audioCache).use { it.write(value) }
         return audioCache
     }
 
     private fun generateAudioFileMap(entity: MovieEntity): HashMap<String, File> {
-        val audiosDataMap = generateAudioMap(entity)
         val audiosFileMap = HashMap<String, File>()
+        entity.audios?.forEach { audio ->
+            val key = audio.audioKey ?: return@forEach
+            val file = SVGACache.buildAudioFile(key)
+            if (file.exists()) audiosFileMap[key] = file
+        }
+        if (audiosFileMap.isNotEmpty()) return audiosFileMap
+        val audiosDataMap = generateAudioMap(entity)
         if (audiosDataMap.count() > 0) {
             audiosDataMap.forEach {
                 val audioCache = SVGACache.buildAudioFile(it.key)
@@ -520,15 +749,58 @@ class SVGAVideoEntity {
         return pngHasTrns(bytes)
     }
 
+    /**
+     * 只读 PNG 的 chunk 头并跳过数据，不再整块读 64KB。读不出来时按有透明处理。
+     */
     private fun fileHasAlpha(filePath: String): Boolean {
         return try {
-            File(filePath).inputStream().use { input ->
-                val header = ByteArray(64 * 1024)
-                val read = input.read(header)
-                if (read <= 0) true else imageHasAlpha(header.copyOf(read))
+            DataInputStream(File(filePath).inputStream().buffered(512)).use { input ->
+                val header = ByteArray(8)
+                input.readFully(header)
+                if (header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte()) return false
+                if (!isPng(header)) return true
+                pngChunksHaveAlpha(input)
             }
         } catch (error: Exception) {
             true
+        }
+    }
+
+    private fun pngChunksHaveAlpha(input: DataInputStream): Boolean {
+        val type = ByteArray(4)
+        val ascii = Charset.forName("US-ASCII")
+        var chunks = 0
+        while (chunks++ < MAX_PNG_CHUNKS) {
+            val length = input.readInt()
+            if (length < 0) return true
+            input.readFully(type)
+            when (String(type, ascii)) {
+                "IHDR" -> {
+                    if (length < 10 || length > 64) return true
+                    val ihdr = ByteArray(length)
+                    input.readFully(ihdr)
+                    val colorType = ihdr[9].toInt() and 0xFF
+                    if (colorType == 4 || colorType == 6 || colorType == 3) return true
+                    skipFully(input, 4L)
+                }
+                "tRNS" -> return true
+                "IDAT", "IEND" -> return false
+                else -> skipFully(input, length + 4L)
+            }
+        }
+        return true
+    }
+
+    private fun skipFully(input: InputStream, count: Long) {
+        var remaining = count
+        while (remaining > 0) {
+            val skipped = input.skip(remaining)
+            if (skipped <= 0) {
+                if (input.read() == -1) throw EOFException()
+                remaining--
+            } else {
+                remaining -= skipped
+            }
         }
     }
 
@@ -564,6 +836,13 @@ class SVGAVideoEntity {
     private companion object {
         private const val MAX_DECODE_SIDE = 720
         private const val SHARED_SOUND_STREAMS = 4
+        private const val BITMAP_BUDGET = 24 * 1024 * 1024
+        private const val SPILL_PREFIX = "spill_"
+        private const val FRAME_BYTES = 192L
+        private const val SHAPE_BYTES = 256L
+        private const val PATH_BYTES = 256L
+        private const val MAX_PNG_CHUNKS = 64
+        private const val IN_MEMORY_IMAGE_LIMIT = 2L * 1024 * 1024
     }
 }
 
