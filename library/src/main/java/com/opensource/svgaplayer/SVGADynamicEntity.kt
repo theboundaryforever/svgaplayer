@@ -1,12 +1,12 @@
 package com.opensource.svgaplayer
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.os.Looper
 import android.text.BoringLayout
 import android.text.StaticLayout
 import android.text.TextPaint
+import com.opensource.svgaplayer.bitmap.SVGABitmapByteArrayDecoder
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -78,17 +78,13 @@ class SVGADynamicEntity {
     }
 
     private fun decodeSampled(bytes: ByteArray, maxSide: Int): Bitmap? {
-        val options = BitmapFactory.Options()
-        options.inJustDecodeBounds = true
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-        var sampleSize = 1
-        if (maxSide > 0) {
-            val longSide = maxOf(options.outWidth, options.outHeight)
-            while (longSide / (sampleSize * 2) >= maxSide) sampleSize *= 2
+        val config = if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) {
+            Bitmap.Config.RGB_565
+        } else {
+            Bitmap.Config.ARGB_8888
         }
-        options.inJustDecodeBounds = false
-        options.inSampleSize = sampleSize
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        val side = maxSide.coerceAtLeast(0)
+        return SVGABitmapByteArrayDecoder.decodeBitmapFrom(bytes, side, side, config)
     }
 
     fun setDynamicText(text: String, textPaint: TextPaint, forKey: String) {

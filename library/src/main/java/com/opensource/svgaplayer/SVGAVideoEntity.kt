@@ -225,16 +225,7 @@ class SVGAVideoEntity {
             prebuildPaths()
             imageTargets = buildImageTargets()
             applyBitmapBudget()
-            if (imageTargets.isEmpty() && spilled.size > 1) {
-                val (width, height) = displaySize()
-                val estimated = width.toLong() * height * 4L * spilled.size
-                if (estimated > BITMAP_BUDGET) {
-                    val scale = sqrt(BITMAP_BUDGET.toDouble() / estimated.toDouble())
-                    budgetedDisplaySize = (width * scale).toInt().coerceAtLeast(1) to
-                        (height * scale).toInt().coerceAtLeast(1)
-                    LogUtils.info(TAG, "bitmap budget estimated=$estimated cap=$BITMAP_BUDGET scale=$scale")
-                }
-            }
+            applyUnplacedBudget(spilled.size)
             movieItem = if (audios.isEmpty()) {
                 null
             } else {
@@ -476,6 +467,20 @@ class SVGAVideoEntity {
         LogUtils.info(TAG, "bitmap budget estimated=$bytes cap=$BITMAP_BUDGET scale=$scale")
     }
 
+    /**
+     * 没有逐元素布局时，每张图都会按整页尺寸解码。多张图先按总预算缩小，避免 JSON / 无布局动画绕过上限。
+     */
+    private fun applyUnplacedBudget(imageCount: Int) {
+        if (imageTargets.isNotEmpty() || imageCount <= 1) return
+        val (width, height) = displaySize()
+        val estimated = width.toLong() * height * 4L * imageCount
+        if (estimated <= BITMAP_BUDGET || estimated <= 0L) return
+        val scale = sqrt(BITMAP_BUDGET.toDouble() / estimated.toDouble())
+        budgetedDisplaySize = (width * scale).toInt().coerceAtLeast(1) to
+            (height * scale).toInt().coerceAtLeast(1)
+        LogUtils.info(TAG, "bitmap budget estimated=$estimated cap=$BITMAP_BUDGET scale=$scale")
+    }
+
     private fun parserImages(obj: MovieEntity) {
         obj.images?.entries?.forEach { entry ->
             val request = decodeRequest(entry.key) ?: return@forEach
@@ -547,6 +552,7 @@ class SVGAVideoEntity {
         prebuildPaths()
         imageTargets = buildImageTargets()
         applyBitmapBudget()
+        applyUnplacedBudget(json.optJSONObject("images")?.length() ?: 0)
     }
 
     private fun resetSprites(entity: MovieEntity) {
@@ -556,6 +562,7 @@ class SVGAVideoEntity {
         prebuildPaths()
         imageTargets = buildImageTargets()
         applyBitmapBudget()
+        applyUnplacedBudget(entity.images?.size ?: 0)
     }
 
     private fun setupAudios(entity: MovieEntity, completionBlock: () -> Unit) {
@@ -725,13 +732,14 @@ class SVGAVideoEntity {
         audioList = emptyList()
         spriteList = emptyList()
         movieItem = null
-        val bitmaps = imageMap.values.toList()
-        imageMap.clear()
+        val bitmaps = imageMap.values
+        val seen = HashSet<Bitmap>(bitmaps.size)
         bitmaps.forEach { bitmap ->
-            if (!bitmap.isRecycled && !SVGABitmapPool.offer(bitmap)) {
+            if (seen.add(bitmap) && !bitmap.isRecycled && !SVGABitmapPool.offer(bitmap)) {
                 bitmap.recycle()
             }
         }
+        imageMap.clear()
     }
 
     private fun isAudioBytes(bytes: ByteArray): Boolean {

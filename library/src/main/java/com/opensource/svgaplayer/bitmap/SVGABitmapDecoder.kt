@@ -54,14 +54,18 @@ internal abstract class SVGABitmapDecoder<T> {
             } else {
                 options.inScaled = false
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-                options.inBitmap = SVGABitmapPool.obtain(expectedWidth, expectedHeight, config)
+            val reused = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                SVGABitmapPool.obtain(expectedWidth, expectedHeight, config).also { options.inBitmap = it }
+            } else {
+                null
             }
             try {
                 onDecode(data, options)
             } catch (error: IllegalArgumentException) {
-                options.inBitmap?.let { if (!it.isRecycled) it.recycle() }
                 options.inBitmap = null
+                if (reused != null && !reused.isRecycled && !SVGABitmapPool.offer(reused)) {
+                    reused.recycle()
+                }
                 onDecode(data, options)
             }
         }

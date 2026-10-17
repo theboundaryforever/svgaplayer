@@ -321,9 +321,11 @@ internal class SVGAVideoShapeEntity {
 
     /**
      * cache 以路径字符串为 key，同一动画里逐帧重复的 shape 共用一个 Path（绘制时只读）。
+     * Path 生成后丢掉 args，路径字符串不再和 Path 一起常驻。
      */
     internal fun buildPath(cache: MutableMap<String, Path>?) {
         if (this.shapePath != null) {
+            args = null
             return
         }
         if (this.type == Type.shape) {
@@ -333,6 +335,7 @@ internal class SVGAVideoShapeEntity {
                 cache != null -> cache.getOrPut(d) { Path().also { SVGAPathEntity(d).buildPath(it) } }
                 else -> Path().also { SVGAPathEntity(d).buildPath(it) }
             }
+            args = null
             return
         }
         val path = Path()
@@ -360,6 +363,7 @@ internal class SVGAVideoShapeEntity {
             path.addRoundRect(RectF(x, y, x + width, y + height), cornerRadius, cornerRadius, Path.Direction.CW)
         }
         this.shapePath = path
+        args = null
     }
 
 }

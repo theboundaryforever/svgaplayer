@@ -98,8 +98,11 @@ internal class SVGAVideoSpriteFrameEntity {
         obj.clipPath?.takeIf { it.isNotEmpty() }?.let {
             maskPath = if (reusable && it == previousObj!!.clipPath) previous!!.maskPath else SVGAPathEntity(it)
         }
-        this.shapes = obj.shapes.map {
-            return@map SVGAVideoShapeEntity(it)
+        // 导出器没写 keep、但内容和上一帧相同时，继续共用同一份 shape，避免每帧复制路径字符串和 Path
+        this.shapes = if (reusable && obj.shapes == previousObj!!.shapes) {
+            previous!!.shapes
+        } else {
+            obj.shapes.map { SVGAVideoShapeEntity(it) }
         }
     }
 
