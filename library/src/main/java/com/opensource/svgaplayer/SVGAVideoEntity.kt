@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.collections.ArrayList
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
  * Created by PonyCui on 16/6/18.
@@ -57,14 +58,9 @@ class SVGAVideoEntity {
     private var soundCallback: SVGASoundManager.SVGASoundCallBack? = null
     internal var imageMap = HashMap<String, Bitmap>()
     private val imageLock = Any()
-    private val pendingImages = HashMap<String, PendingImage>()
     private val visibilityByKey = HashMap<String, BitSet>()
     private var imageVisibility = emptyMap<String, BitSet>()
     private var retainedBudget = 1
-    private val prefetchGeneration = AtomicInteger()
-    private val lastPrefetchFrame = AtomicInteger(Int.MIN_VALUE)
-    private val prefetchFrame = AtomicInteger(0)
-    private val prefetchRunning = AtomicBoolean(false)
     private var imageTargets = emptyMap<String, Pair<Int, Int>>()
     private var mCacheDir: File
     private var mFrameHeight = 0
@@ -116,124 +112,12 @@ class SVGAVideoEntity {
     }
 
     /**
-     * 播放走到这一帧时，只提前解码紧接着几帧会出现的图层，并立刻释放已经播过去的。
-     * 逐帧图序列一帧一张全屏图，预取窗口开多大就会常驻多少张，所以窗口必须小；
-     * 常驻总量还有硬上限，超限时先扔离下次出现最远的图层。
-     * 全程都在画面上的图层不参与释放，压缩数据也不保留。
+     * 图片在解析阶段已全部解码，播放期间不需要再做任何按帧的加载或释放。
+     * 保留这个空实现是为了兼容 SGVADrawer 每帧的调用点，避免再引入
+     * 「异步解码完没人触发重绘」「后台淘汰和正在绘制的帧抢 Bitmap」这类问题。
      */
     internal fun onFrame(frameIndex: Int) {
-        if (recycled.get()) return
-        val hasPending = synchronized(imageLock) { pendingImages.isNotEmpty() }
-        if (!hasPending) return
-        prefetchFrame.set(frameIndex)
-        val step = (lookaheadFrames() / 2).coerceAtLeast(1)
-        val last = lastPrefetchFrame.get()
-        if (frameIndex in last until last + step) return
-        lastPrefetchFrame.set(frameIndex)
-        if (!prefetchRunning.compareAndSet(false, true)) return
-        val generation = prefetchGeneration.get()
-        imageScheduleExecutor.execute {
-            var processed = -1
-            try {
-                while (!recycled.get() && generation == prefetchGeneration.get()) {
-                    val frame = prefetchFrame.get()
-                    if (frame == processed) break
-                    processed = frame
-                    runPrefetch(frame, generation)
-                }
-            } finally {
-                prefetchRunning.set(false)
-                // 排队期间又来了新帧，补跑一次，避免停在旧窗口
-                if (!recycled.get() && prefetchFrame.get() != processed) {
-                    lastPrefetchFrame.set(Int.MIN_VALUE)
-                    onFrame(prefetchFrame.get())
-                }
-            }
-        }
-    }
-
-    private fun runPrefetch(frameIndex: Int, generation: Int) {
-        val missing = synchronized(imageLock) {
-            if (recycled.get() || generation != prefetchGeneration.get()) return
-            keysForWindow(frameIndex).mapNotNull { key ->
-                if (imageMap.containsKey(key)) null else pendingImages[key]
-            }
-        }
-        val decoded = decodeParallel(missing.map { pending ->
-            pending.key to { decodePending(pending) }
-        })
-        synchronized(imageLock) {
-            if (recycled.get() || generation != prefetchGeneration.get()) {
-                decoded.values.forEach { bitmap -> if (!bitmap.isRecycled) bitmap.recycle() }
-                return
-            }
-            decoded.forEach { (key, bitmap) ->
-                val previous = imageMap.put(key, bitmap)
-                if (previous != null && previous !== bitmap && !previous.isRecycled) {
-                    previous.recycle()
-                }
-            }
-            val keep = keysForWindow(frameIndex)
-            val current = keysVisibleAt(frameIndex)
-            val iterator = imageMap.entries.iterator()
-            while (iterator.hasNext()) {
-                val entry = iterator.next()
-                if (keep.contains(entry.key) || current.contains(entry.key)) continue
-                if (!pendingImages.containsKey(entry.key)) continue
-                iterator.remove()
-                if (!entry.value.isRecycled) entry.value.recycle()
-            }
-            enforceResidentBudget(frameIndex)
-        }
-    }
-
-    /** 常驻 Bitmap 超过硬上限时，先释放离下次出现最远、且当前帧用不到的图层。 */
-    private fun enforceResidentBudget(frameIndex: Int) {
-        var total = residentBytesLocked()
-        if (total <= MAX_RESIDENT_BYTES) return
-        val current = keysVisibleAt(frameIndex)
-        val candidates = imageMap.keys
-            .filter { key -> !current.contains(key) && pendingImages.containsKey(key) }
-            .sortedByDescending { key -> nextVisibleIn(visibilityByKey[key], frameIndex) }
-        for (key in candidates) {
-            if (total <= MAX_RESIDENT_BYTES) break
-            val bitmap = imageMap.remove(key) ?: continue
-            if (!bitmap.isRecycled) {
-                total -= bitmap.allocationByteCount
-                bitmap.recycle()
-            }
-        }
-    }
-
-    private fun residentBytesLocked(): Int {
-        var bytes = 0
-        imageMap.values.forEach { bitmap ->
-            if (!bitmap.isRecycled) bytes += bitmap.allocationByteCount
-        }
-        return bytes
-    }
-
-    private fun keysVisibleAt(frameIndex: Int): Set<String> {
-        if (frames <= 0 || frameIndex !in 0 until frames) return emptySet()
-        val result = HashSet<String>()
-        visibilityByKey.forEach { (key, bits) ->
-            if (bits.isEmpty || bits.get(frameIndex)) result.add(key)
-        }
-        return result
-    }
-
-    /** 距离下一次出现还有多少帧（算上循环绕回）；不会再出现记为最大值。 */
-    private fun nextVisibleIn(bits: BitSet?, frameIndex: Int): Int {
-        if (bits == null || bits.isEmpty || frames <= 0) return 0
-        val next = bits.nextSetBit(frameIndex.coerceAtLeast(0))
-        if (next >= 0) return next - frameIndex
-        val first = bits.nextSetBit(0)
-        return if (first >= 0) (frames - frameIndex) + first else Int.MAX_VALUE
-    }
-
-    private fun isPersistent(bits: BitSet): Boolean {
-        if (bits.isEmpty || frames <= 0) return true
-        return bits.cardinality() * 2 >= frames
+        // no-op: 所有 Bitmap 已在 loadImages 中解码完成
     }
 
     constructor(json: JSONObject, cacheDir: File) : this(json, cacheDir, 0, 0)
@@ -481,18 +365,16 @@ class SVGAVideoEntity {
     private fun logImageMemory(total: Int, startedMs: Long) {
         val resident: Int
         val bitmapBytes: Int
-        val sourceBytes: Int
         synchronized(imageLock) {
             resident = imageMap.size
             bitmapBytes = imageMap.values.sumOf { bitmap ->
                 if (bitmap.isRecycled) 0 else bitmap.allocationByteCount
             }
-            sourceBytes = pendingImages.values.sumOf { pending -> pending.bytes?.size ?: 0 }
         }
         val elapsed = SystemClock.elapsedRealtime() - startedMs
         LogUtils.info(
             TAG,
-            "images=$total, resident=$resident, bitmapBytes=$bitmapBytes, sourceBytes=$sourceBytes, imageDecodeMs=$elapsed"
+            "images=$total, resident=$resident, bitmapBytes=$bitmapBytes, imageDecodeMs=$elapsed"
         )
     }
 
@@ -680,7 +562,6 @@ class SVGAVideoEntity {
 
     private fun recycleResources() {
         if (!recycled.compareAndSet(false, true)) return
-        prefetchGeneration.incrementAndGet()
         if (SVGASoundManager.isInit()) {
             audioList.forEach {
                 it.soundID?.let { id -> SVGASoundManager.unload(id) }
@@ -693,7 +574,6 @@ class SVGAVideoEntity {
         spriteList = emptyList()
         movieItem = null
         val bitmaps = synchronized(imageLock) {
-            pendingImages.clear()
             visibilityByKey.clear()
             val values = imageMap.values.toList()
             imageMap.clear()
@@ -718,49 +598,49 @@ class SVGAVideoEntity {
      * 不是全程可见的图层都保留一份压缩数据，Bitmap 释放后还能重新解码；
      * 全程可见的图层不保留，省掉这份重复占用。
      */
+    /**
+     * 图片太多时的总量控制：如果所有图按目标尺寸解码后的总像素超过常驻上限，
+     * 说明它们同时出现在画面上时淘汰谁都救不回来，只能按比例整体缩小解码尺寸，
+     * 把最坏情况的总常驻压回上限内。图不多的动画不受影响。
+     */
+    private fun fitSourcesToBudget(sources: List<ImageSource>) {
+        var totalBytes = 0L
+        sources.forEach { source ->
+            if (source.reqWidth <= 0 || source.reqHeight <= 0) return@forEach
+            val bytesPerPixel = if (source.config == Bitmap.Config.RGB_565) 2L else 4L
+            totalBytes += source.reqWidth.toLong() * source.reqHeight.toLong() * bytesPerPixel
+        }
+        if (totalBytes <= MAX_RESIDENT_BYTES) return
+        val scale = sqrt(MAX_RESIDENT_BYTES.toDouble() / totalBytes.toDouble())
+        sources.forEach { source ->
+            if (source.reqWidth <= 0 || source.reqHeight <= 0) return@forEach
+            source.reqWidth = (source.reqWidth * scale).toInt().coerceAtLeast(1)
+            source.reqHeight = (source.reqHeight * scale).toInt().coerceAtLeast(1)
+        }
+        LogUtils.info(
+            TAG,
+            "too many images: ${sources.size} images, decoded total would be ${totalBytes / 1024}KB, scaled by $scale"
+        )
+    }
+
+    /**
+     * 所有图片在解析阶段一次性解码完成，播放期间不再动态解码或淘汰。
+     * 之前的按帧懒加载会在某些情况下让图层缺失（暂停/单帧步进时异步解码完没人触发重绘、
+     * 后台淘汰与正在绘制的帧抢 Bitmap），所以恢复成原始的 eager 语义；
+     * 内存控制只在解码前做：按图层实际显示尺寸定解码目标（[buildImageTargets]），
+     * 图片太多时整体降分辨率（[fitSourcesToBudget]），把总量压在上限内。
+     */
     private fun loadImages(sources: List<ImageSource>) {
         val started = SystemClock.elapsedRealtime()
         if (sources.isEmpty()) {
             logImageMemory(0, started)
             return
         }
+        fitSourcesToBudget(sources)
         sources.forEach { source -> visibilityByKey[source.key] = source.visibility }
-        if (imageVisibility.isEmpty() || frames <= 0) {
-            val decoded = decodeParallel(sources.map { source -> source.key to { decodeSource(source) } })
-            synchronized(imageLock) {
-                decoded.forEach { (key, bitmap) -> imageMap[key] = bitmap }
-                enforceResidentBudget(0)
-            }
-            logImageMemory(sources.size, started)
-            return
-        }
-        val window = lookaheadFrames()
-        val initial = ArrayList<ImageSource>()
-        sources.forEach { source ->
-            val bits = source.visibility
-            val inInitial = bits.isEmpty || visibleIn(bits, 0, window)
-            if (inInitial) initial.add(source)
-            // 只有「开头就出现且全程可见」的图层不需要保留压缩源；
-            // 出现得晚的常驻图层也得留，否则轮到它时无从解码。
-            if (!inInitial || !isPersistent(bits)) {
-                val storedBytes = if (source.filePath.isNotEmpty()) null else source.bytes?.copyOf()
-                if (storedBytes == null && source.filePath.isEmpty()) return@forEach
-                pendingImages[source.key] = PendingImage(
-                    source.key,
-                    storedBytes,
-                    source.filePath,
-                    source.reqWidth,
-                    source.reqHeight,
-                    source.config,
-                    source.srcWidth,
-                    source.srcHeight
-                )
-            }
-        }
-        val decoded = decodeParallel(initial.map { source -> source.key to { decodeSource(source) } })
+        val decoded = decodeParallel(sources.map { source -> source.key to { decodeSource(source) } })
         synchronized(imageLock) {
             decoded.forEach { (key, bitmap) -> imageMap[key] = bitmap }
-            enforceResidentBudget(0)
         }
         logImageMemory(sources.size, started)
     }
@@ -774,18 +654,6 @@ class SVGAVideoEntity {
             source.config,
             source.srcWidth,
             source.srcHeight
-        )
-    }
-
-    private fun decodePending(pending: PendingImage): Bitmap? {
-        return decodeImage(
-            pending.bytes,
-            pending.filePath,
-            pending.reqWidth,
-            pending.reqHeight,
-            pending.config,
-            pending.srcWidth,
-            pending.srcHeight
         )
     }
 
@@ -844,15 +712,6 @@ class SVGAVideoEntity {
         }
     }
 
-    private fun keysForWindow(frameIndex: Int): Set<String> {
-        val end = frameIndex + lookaheadFrames()
-        val result = HashSet<String>()
-        visibilityByKey.forEach { (key, bits) ->
-            if (bits.isEmpty || visibleIn(bits, frameIndex, end)) result.add(key)
-        }
-        return result
-    }
-
     private fun visibleIn(bits: BitSet, start: Int, endInclusive: Int): Boolean {
         if (bits.isEmpty) return false
         val lastFrame = frames - 1
@@ -903,37 +762,23 @@ class SVGAVideoEntity {
         val key: String,
         val bytes: ByteArray?,
         val filePath: String,
-        val reqWidth: Int,
-        val reqHeight: Int,
+        var reqWidth: Int,
+        var reqHeight: Int,
         val config: Bitmap.Config,
         val srcWidth: Int,
         val srcHeight: Int,
         val visibility: BitSet
     )
 
-    private class PendingImage(
-        val key: String,
-        var bytes: ByteArray?,
-        val filePath: String,
-        val reqWidth: Int,
-        val reqHeight: Int,
-        val config: Bitmap.Config,
-        val srcWidth: Int,
-        val srcHeight: Int
-    )
-
     private companion object {
         private const val MAX_DECODE_SIDE = 720
 
-        /** 单个动画允许常驻的 Bitmap 总量上限；全程可见图层的总和超过它时以图层总和为准。 */
+        /** 单个动画所有图片按目标尺寸解码后的总量上限，超过时整体降分辨率（见 fitSourcesToBudget）。 */
         private const val MAX_RESIDENT_BYTES = 24 * 1024 * 1024
         private const val SHARED_SOUND_STREAMS = 4
         private val imageThreadNum = AtomicInteger(0)
         private val imageDecodeExecutor = Executors.newFixedThreadPool(2) { runnable ->
             Thread(runnable, "SVGA-Bitmap-${imageThreadNum.getAndIncrement()}").apply { isDaemon = true }
-        }
-        private val imageScheduleExecutor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "SVGA-Bitmap-Schedule").apply { isDaemon = true }
         }
     }
 }
