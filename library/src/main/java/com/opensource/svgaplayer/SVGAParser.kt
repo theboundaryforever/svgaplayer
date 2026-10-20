@@ -43,7 +43,7 @@ class SVGAParser(context: Context?) {
         SVGACache.onCreate(context)
         val lowRam = isLowRamDevice(mContext)
         setDecodeConcurrency(if (lowRam) 1 else DECODE_THREADS)
-        setMemoryCacheSize(if (lowRam) 6 * 1024 * 1024 else 12 * 1024 * 1024)
+        setMemoryCacheSize(if (lowRam) 6 * 1024 * 1024 else 16 * 1024 * 1024)
     }
 
     @Volatile
@@ -62,13 +62,15 @@ class SVGAParser(context: Context?) {
     }
 
     // 缓存大小（字节）。低内存设备在 init 时降到 6MB。
-    private var memoryCacheMaxBytes = 12 * 1024 * 1024
+    private var memoryCacheMaxBytes = 16 * 1024 * 1024
 
     private var memoryCache = newMemoryCache(memoryCacheMaxBytes)
 
     private fun newMemoryCache(maxBytes: Int) = object : LruCache<String, SVGAVideoEntity>(maxBytes) {
         override fun sizeOf(key: String, value: SVGAVideoEntity): Int {
-            return value.estimateSize().coerceAtMost(maxSize())
+            // 按播放期间的真实峰值记账，不能截断：截断后一份实际几十 MB 的动画
+            // 在账面上只有缓存上限那么大，会被缓存长期留住不释放。
+            return value.estimateSize()
         }
 
         override fun entryRemoved(evicted: Boolean, key: String, oldValue: SVGAVideoEntity, newValue: SVGAVideoEntity?) {
@@ -578,8 +580,12 @@ class SVGAParser(context: Context?) {
                 }
 
                 logD("Decoding successful for ${task.cacheKey}. Putting into memory cache.")
-                videoItem.retain()
-                memoryCache.put(memoryKey(task.cacheKey, task.reqWidth, task.reqHeight), videoItem)
+                // 峰值超过缓存上限的动画直接不进缓存：放进去也记不下真实占用，
+                // 只会把几十 MB 的 Bitmap 钉在内存里，直到下一次淘汰才释放。
+                if (videoItem.estimateSize() <= memoryCache.maxSize()) {
+                    videoItem.retain()
+                    memoryCache.put(memoryKey(task.cacheKey, task.reqWidth, task.reqHeight), videoItem)
+                }
 
                 logD("Preparing video item for rendering...")
                 // 序列化 prepare，避免同时 allocate 大量 Bitmap

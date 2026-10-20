@@ -8,14 +8,38 @@ import org.json.JSONObject
 
 /**
  * Created by cuiminghui on 2016/10/17.
+ *
+ * 一部动画动辄几百图层 × 几百帧，帧对象有几十万个，所以这里不能给每帧都建
+ * Matrix / Rect 对象（Matrix 还带 native 分配）。变换只存 6 个 float，
+ * 绘制时再灌进共享的 Matrix；没有布局的帧共享同一个零布局对象。
  */
 internal class SVGAVideoSpriteFrameEntity {
 
     var alpha: Double
-    var layout = SVGARect(0.0, 0.0, 0.0, 0.0)
-    var transform = Matrix()
+    var layout: SVGARect = ZERO_LAYOUT
+    var transformA = 1.0f
+    var transformB = 0.0f
+    var transformC = 0.0f
+    var transformD = 1.0f
+    var transformTx = 0.0f
+    var transformTy = 0.0f
     var maskPath: SVGAPathEntity? = null
-    var shapes: List<SVGAVideoShapeEntity> = listOf()
+    var shapes: List<SVGAVideoShapeEntity> = emptyList()
+
+    /** 把本帧变换写入给定的 Matrix（绘制时用共享 Matrix 反复调用，不新建对象）。 */
+    fun loadTransform(out: Matrix) {
+        val values = scratchValues
+        values[0] = transformA
+        values[1] = transformC
+        values[2] = transformTx
+        values[3] = transformB
+        values[4] = transformD
+        values[5] = transformTy
+        values[6] = 0.0f
+        values[7] = 0.0f
+        values[8] = 1.0f
+        out.setValues(values)
+    }
 
     constructor(obj: JSONObject) {
         this.alpha = obj.optDouble("alpha", 0.0)
@@ -23,23 +47,12 @@ internal class SVGAVideoSpriteFrameEntity {
             layout = SVGARect(it.optDouble("x", 0.0), it.optDouble("y", 0.0), it.optDouble("width", 0.0), it.optDouble("height", 0.0))
         }
         obj.optJSONObject("transform")?.let {
-            val arr = FloatArray(9)
-            val a = it.optDouble("a", 1.0)
-            val b = it.optDouble("b", 0.0)
-            val c = it.optDouble("c", 0.0)
-            val d = it.optDouble("d", 1.0)
-            val tx = it.optDouble("tx", 0.0)
-            val ty = it.optDouble("ty", 0.0)
-            arr[0] = a.toFloat()
-            arr[1] = c.toFloat()
-            arr[2] = tx.toFloat()
-            arr[3] = b.toFloat()
-            arr[4] = d.toFloat()
-            arr[5] = ty.toFloat()
-            arr[6] = 0.0.toFloat()
-            arr[7] = 0.0.toFloat()
-            arr[8] = 1.0.toFloat()
-            transform.setValues(arr)
+            transformA = it.optDouble("a", 1.0).toFloat()
+            transformB = it.optDouble("b", 0.0).toFloat()
+            transformC = it.optDouble("c", 0.0).toFloat()
+            transformD = it.optDouble("d", 1.0).toFloat()
+            transformTx = it.optDouble("tx", 0.0).toFloat()
+            transformTy = it.optDouble("ty", 0.0).toFloat()
         }
         obj.optString("clipPath")?.let { d ->
             if (d.isNotEmpty()) {
@@ -65,30 +78,28 @@ internal class SVGAVideoSpriteFrameEntity {
                     ?: 0.0f).toDouble())
         }
         obj.transform?.let {
-            val arr = FloatArray(9)
-            val a = it.a ?: 1.0f
-            val b = it.b ?: 0.0f
-            val c = it.c ?: 0.0f
-            val d = it.d ?: 1.0f
-            val tx = it.tx ?: 0.0f
-            val ty = it.ty ?: 0.0f
-            arr[0] = a
-            arr[1] = c
-            arr[2] = tx
-            arr[3] = b
-            arr[4] = d
-            arr[5] = ty
-            arr[6] = 0.0f
-            arr[7] = 0.0f
-            arr[8] = 1.0f
-            transform.setValues(arr)
+            transformA = it.a ?: 1.0f
+            transformB = it.b ?: 0.0f
+            transformC = it.c ?: 0.0f
+            transformD = it.d ?: 1.0f
+            transformTx = it.tx ?: 0.0f
+            transformTy = it.ty ?: 0.0f
         }
         obj.clipPath?.takeIf { it.isNotEmpty() }?.let {
             maskPath = SVGAPathEntity(it)
         }
-        this.shapes = obj.shapes.map {
-            return@map SVGAVideoShapeEntity(it)
+        this.shapes = if (obj.shapes.isEmpty()) {
+            emptyList()
+        } else {
+            obj.shapes.map {
+                return@map SVGAVideoShapeEntity(it)
+            }
         }
+    }
+
+    private companion object {
+        private val ZERO_LAYOUT = SVGARect(0.0, 0.0, 0.0, 0.0)
+        private val scratchValues = FloatArray(9)
     }
 
 }
