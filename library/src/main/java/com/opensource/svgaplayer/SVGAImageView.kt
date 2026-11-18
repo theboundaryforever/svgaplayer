@@ -56,6 +56,10 @@ open class SVGAImageView @JvmOverloads constructor(
     private val mAnimatorUpdateListener = AnimatorUpdateListener(this)
     private var mStartFrame = 0
     private var mEndFrame = 0
+    private var bindGeneration = 0
+    private var playWhenReady = false
+    private var pendingRange: SVGARange? = null
+    private var pendingReverse = false
 
     init {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR2) {
@@ -126,6 +130,14 @@ open class SVGAImageView @JvmOverloads constructor(
     }
 
     fun startAnimation(range: SVGARange?, reverse: Boolean = false) {
+        if (getSVGADrawable() == null) {
+            if (retainedItem != null) {
+                pendingRange = range
+                pendingReverse = reverse
+                playWhenReady = true
+            }
+            return
+        }
         stopAnimation(false)
         play(range, reverse)
     }
@@ -211,6 +223,9 @@ open class SVGAImageView @JvmOverloads constructor(
     }
 
     fun clear() {
+        bindGeneration++
+        playWhenReady = false
+        pendingRange = null
         getSVGADrawable()?.cleared = true
         getSVGADrawable()?.clear()
         setImageDrawable(null)
@@ -227,6 +242,8 @@ open class SVGAImageView @JvmOverloads constructor(
     }
 
     fun stopAnimation(clear: Boolean) {
+        playWhenReady = false
+        pendingRange = null
         mAnimator?.cancel()
         mAnimator?.removeAllListeners()
         mAnimator?.removeAllUpdateListeners()
@@ -240,16 +257,35 @@ open class SVGAImageView @JvmOverloads constructor(
 
     fun setVideoItem(videoItem: SVGAVideoEntity?, dynamicItem: SVGADynamicEntity?) {
         val previousDrawable = getSVGADrawable()
+        val generation = ++bindGeneration
         hold(videoItem)
         if (videoItem == null) {
+            playWhenReady = false
+            pendingRange = null
             setImageDrawable(null)
-        } else {
-            val drawable = SVGADrawable(videoItem, dynamicItem ?: SVGADynamicEntity())
-            drawable.cleared = true
-            setImageDrawable(drawable)
+            if (previousDrawable != null) previousDrawable.clear()
+            return
         }
-        if (previousDrawable != null && previousDrawable !== getSVGADrawable()) {
-            previousDrawable.clear()
+        val dynamic = dynamicItem ?: SVGADynamicEntity()
+        SVGADecodeSize.resolve(this) { width, height ->
+            if (generation != bindGeneration) return@resolve
+            videoItem.decodeForView(width, height) {
+                if (generation != bindGeneration || retainedItem !== videoItem) return@decodeForView
+                val drawable = SVGADrawable(videoItem, dynamic)
+                drawable.cleared = true
+                drawable.scaleType = scaleType
+                setImageDrawable(drawable)
+                if (previousDrawable != null && previousDrawable !== getSVGADrawable()) {
+                    previousDrawable.clear()
+                }
+                if (playWhenReady) {
+                    val range = pendingRange
+                    val reverse = pendingReverse
+                    playWhenReady = false
+                    pendingRange = null
+                    startAnimation(range, reverse)
+                }
+            }
         }
     }
 

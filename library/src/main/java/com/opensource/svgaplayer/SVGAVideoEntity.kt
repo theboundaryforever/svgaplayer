@@ -5,6 +5,8 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.SoundPool
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import com.opensource.svgaplayer.bitmap.ImageBounds
 import com.opensource.svgaplayer.bitmap.SVGABitmapByteArrayDecoder
@@ -65,6 +67,14 @@ class SVGAVideoEntity {
     private var mCacheDir: File
     private var mFrameHeight = 0
     private var mFrameWidth = 0
+    private val decodeLock = Any()
+    private val decodeWaiters = ArrayList<() -> Unit>()
+    private var decoding = false
+    private var imagesDecoded = false
+    private var requestedWidth = 0
+    private var requestedHeight = 0
+    private var pendingMovieImages: Map<String, ByteString>? = null
+    private var pendingJsonImages: JSONObject? = null
     private var mPlayCallback: SVGAParser.PlayCallback?=null
     private lateinit var mCallback: () -> Unit
     private val refCount = AtomicInteger(0)
@@ -129,12 +139,18 @@ class SVGAVideoEntity {
         val movieJsonObject = json.optJSONObject("movie") ?: return
         setupByJson(movieJsonObject)
         resetSprites(json)
-        try {
-            parserImages(json)
-        } catch (e: Exception) {
-            e.printStackTrace()
-        } catch (e: OutOfMemoryError) {
-            e.printStackTrace()
+        if (frameWidth > 0 && frameHeight > 0) {
+            try {
+                parserImages(json)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } catch (e: OutOfMemoryError) {
+                e.printStackTrace()
+            }
+            imagesDecoded = true
+        } else {
+            pendingJsonImages = json.optJSONObject("images")?.takeIf { it.length() > 0 }
+            imagesDecoded = pendingJsonImages == null
         }
     }
 
@@ -156,12 +172,18 @@ class SVGAVideoEntity {
         this.mCacheDir = cacheDir
         entity.params?.let(this::setupByMovie)
         resetSprites(entity)
-        try {
-            parserImages(entity)
-        } catch (e: Exception) {
-            e.printStackTrace()
-        } catch (e: OutOfMemoryError) {
-            e.printStackTrace()
+        if (frameWidth > 0 && frameHeight > 0) {
+            try {
+                parserImages(entity)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } catch (e: OutOfMemoryError) {
+                e.printStackTrace()
+            }
+            imagesDecoded = true
+        } else {
+            pendingMovieImages = entity.images?.takeIf { it.isNotEmpty() }
+            imagesDecoded = pendingMovieImages == null
         }
         this.movieItem = withoutImageBytes(entity)
     }
@@ -248,6 +270,80 @@ class SVGAVideoEntity {
         return if (header == null || header.hasAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
     }
 
+    /**
+     * 调用方没传解码尺寸时，图片先留着。控件绑上来之后按控件像素解，
+     * 麦位头饰就不会按画布长边顶到 720。
+     * 已经解过的实体直接复用，避免同一个缓存对象按两个尺寸各解一份。
+     */
+    internal fun decodeForView(width: Int, height: Int, onReady: () -> Unit) {
+        val (targetWidth, targetHeight) = capToMaxSide(width.coerceAtLeast(1), height.coerceAtLeast(1))
+        val start = synchronized(decodeLock) {
+            if (imagesDecoded) {
+                0
+            } else {
+                decodeWaiters.add(onReady)
+                if (targetWidth > requestedWidth) requestedWidth = targetWidth
+                if (targetHeight > requestedHeight) requestedHeight = targetHeight
+                if (decoding) {
+                    1
+                } else {
+                    decoding = true
+                    2
+                }
+            }
+        }
+        when (start) {
+            0 -> dispatchReady(listOf(onReady))
+            2 -> viewDecodeExecutor.execute { runDeferredDecode() }
+        }
+    }
+
+    private fun runDeferredDecode() {
+        val (width, height) = synchronized(decodeLock) { requestedWidth to requestedHeight }
+        mFrameWidth = width
+        mFrameHeight = height
+        imageTargets = buildImageTargets()
+        measureBudget()
+        try {
+            pendingMovieImages?.let { parserImages(it) }
+            if (pendingMovieImages == null) {
+                pendingJsonImages?.let { images ->
+                    parserImages(JSONObject().put("images", images))
+                }
+            }
+        } catch (error: Exception) {
+            error.printStackTrace()
+        } catch (error: OutOfMemoryError) {
+            error.printStackTrace()
+        }
+        val waiters = synchronized(decodeLock) {
+            imagesDecoded = true
+            decoding = false
+            pendingMovieImages = null
+            pendingJsonImages = null
+            val copy = decodeWaiters.toList()
+            decodeWaiters.clear()
+            copy
+        }
+        dispatchReady(waiters)
+    }
+
+    private fun dispatchReady(callbacks: List<() -> Unit>) {
+        if (callbacks.isEmpty()) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            callbacks.forEach { it.invoke() }
+        } else {
+            mainHandler.post { callbacks.forEach { it.invoke() } }
+        }
+    }
+
+    private fun capToMaxSide(width: Int, height: Int): Pair<Int, Int> {
+        val longSide = max(width, height)
+        if (longSide <= MAX_DECODE_SIDE) return width to height
+        val scale = MAX_DECODE_SIDE.toFloat() / longSide.toFloat()
+        return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
+    }
+
     private fun displaySize(): Pair<Int, Int> {
         val sourceWidth = if (mFrameWidth > 0) mFrameWidth else videoSize.width.toInt()
         val sourceHeight = if (mFrameHeight > 0) mFrameHeight else videoSize.height.toInt()
@@ -311,22 +407,27 @@ class SVGAVideoEntity {
     }
 
     private fun parserImages(obj: MovieEntity) {
+        val images = obj.images ?: return
+        parserImages(images)
+    }
+
+    private fun parserImages(images: Map<String, ByteString>) {
         val sources = ArrayList<ImageSource>()
-        obj.images?.entries?.forEach { entry ->
-            val request = decodeRequest(entry.key) ?: return@forEach
-            val bytes = entry.value.toDecodeBytes()
+        images.forEach { (key, value) ->
+            val request = decodeRequest(key) ?: return@forEach
+            val bytes = value.toDecodeBytes()
             if (bytes.size < 4 || isAudioBytes(bytes)) {
                 return@forEach
             }
             val header = ImageBounds.read(bytes)
             val filePath = try {
-                generateBitmapFilePath(entry.value.utf8(), entry.key)
+                generateBitmapFilePath(value.utf8(), key)
             } catch (error: Exception) {
                 ""
             }
             sources.add(
                 ImageSource(
-                    entry.key,
+                    key,
                     bytes,
                     filePath,
                     request.first,
@@ -334,7 +435,7 @@ class SVGAVideoEntity {
                     imageConfig(header),
                     header?.width ?: 0,
                     header?.height ?: 0,
-                    imageVisibility[bitmapKey(entry.key)] ?: BitSet()
+                    imageVisibility[bitmapKey(key)] ?: BitSet()
                 )
             )
         }
@@ -573,6 +674,8 @@ class SVGAVideoEntity {
         audioList = emptyList()
         spriteList = emptyList()
         movieItem = null
+        pendingMovieImages = null
+        pendingJsonImages = null
         val bitmaps = synchronized(imageLock) {
             visibilityByKey.clear()
             val values = imageMap.values.toList()
@@ -780,6 +883,10 @@ class SVGAVideoEntity {
         private val imageDecodeExecutor = Executors.newFixedThreadPool(2) { runnable ->
             Thread(runnable, "SVGA-Bitmap-${imageThreadNum.getAndIncrement()}").apply { isDaemon = true }
         }
+        private val viewDecodeExecutor = Executors.newFixedThreadPool(2) { runnable ->
+            Thread(runnable, "SVGA-ViewDecode-${imageThreadNum.getAndIncrement()}").apply { isDaemon = true }
+        }
+        private val mainHandler = Handler(Looper.getMainLooper())
     }
 }
 
