@@ -99,11 +99,13 @@ open class SVGAImageView @JvmOverloads constructor(
 
     private fun parserSource(source: String) {
         val refImgView = WeakReference<SVGAImageView>(this)
-        val parser = SVGAParser(context)
+        val parser = SVGAParser.shareParser()
+        parser.ensureContext(context)
+        // 按控件尺寸解析，不同大小的控件各用各的缓存
         if (source.startsWith("http://") || source.startsWith("https://")) {
-            parser.decodeFromURL(URL(source), createParseCompletion(refImgView))
+            parser.decodeFromURL(this, URL(source), createParseCompletion(refImgView))
         } else {
-            parser.decodeFromAssets(source, createParseCompletion(refImgView))
+            parser.decodeFromAssets(this, source, createParseCompletion(refImgView))
         }
     }
 

@@ -30,10 +30,16 @@ internal object SVGADecodeSize {
             return
         }
         val listener = object : ViewTreeObserver.OnPreDrawListener {
+            private var done = false
+
             override fun onPreDraw(): Boolean {
-                if (observer.isAlive) {
-                    observer.removeOnPreDrawListener(this)
+                // 挂载后原来的 observer 会失效，要从当前的 observer 上移除
+                val current = view.viewTreeObserver
+                if (current.isAlive) {
+                    current.removeOnPreDrawListener(this)
                 }
+                if (done) return true
+                done = true
                 val size = read(view) ?: fallback(view)
                 onReady(size.first, size.second)
                 return true

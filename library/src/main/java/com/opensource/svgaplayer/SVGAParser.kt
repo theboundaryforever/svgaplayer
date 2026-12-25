@@ -102,7 +102,20 @@ class SVGAParser(context: Context?) {
     }
 
     private val fileLockMap = ConcurrentHashMap<String, Any>()
-    private val downloadTasks = ConcurrentHashMap<String, MutableList<() -> Unit>>()
+    private class DownloadWaiter(val start: () -> Unit, val callback: ParseCompletion?)
+
+    private class Download(val waiters: MutableList<DownloadWaiter> = ArrayList()) {
+        var cancel: (() -> Unit)? = null
+    }
+
+    // 两张表都只在各自的 synchronized 块里访问
+    private val downloadTasks = HashMap<String, Download>()
+    private val inFlight = HashMap<String, MutableList<ParseCompletion?>>()
+
+    /** XML 加载用的共享实例可能还没调用过 init。 */
+    internal fun ensureContext(context: Context) {
+        if (mContext == null) init(context)
+    }
 
     // FileDownloader 支持并发与取消
     class FileDownloader(private val maxConcurrent: Int = 3) {
@@ -291,48 +304,62 @@ class SVGAParser(context: Context?) {
             return null
         }
 
-        synchronized(downloadTasks) {
-            if (downloadTasks.containsKey(url.toString())) {
-                logD("URL ${url.toString()} is already downloading, adding to wait list.")
-                downloadTasks[url.toString()]?.add {
-                    submitDecodeTask(
-                        cacheFile,
-                        null,
-                        cacheKey,
-                        callback,
-                        playCallback,
-                        url.toString(),
-                        if (visible) 10 else 0,
-                        reqWidth = reqWidth,
-                        reqHeight = reqHeight
-                    )
-                }
-                return null
-            } else {
-                logD("Starting new download task for URL: ${url.toString()}")
-                downloadTasks[url.toString()] = mutableListOf({
-                    submitDecodeTask(
-                        cacheFile,
-                        null,
-                        cacheKey,
-                        callback,
-                        playCallback,
-                        url.toString(),
-                        if (visible) 10 else 0,
-                        reqWidth = reqWidth,
-                        reqHeight = reqHeight
-                    )
-                })
+        val key = url.toString()
+        val waiter = DownloadWaiter({
+            submitDecodeTask(
+                cacheFile,
+                null,
+                cacheKey,
+                callback,
+                playCallback,
+                key,
+                if (visible) 10 else 0,
+                reqWidth = reqWidth,
+                reqHeight = reqHeight
+            )
+        }, callback)
+
+        var isNew = false
+        val download = synchronized(downloadTasks) {
+            val current = downloadTasks[key] ?: Download().also {
+                downloadTasks[key] = it
+                isNew = true
             }
+            current.waiters.add(waiter)
+            current
         }
 
-        return fileDownloader.download(url.toString(), cacheFile, { file ->
-            logD("URL download succeeded: ${url.toString()}, invoking ${downloadTasks[url.toString()]?.size ?: 0} waiting tasks.")
-            downloadTasks.remove(url.toString())?.forEach { it.invoke() }
-        }, { e ->
-            logE("URL download failed: ${url.toString()}, error: ${e.message}")
-            downloadTasks.remove(url.toString())?.forEach { postError(callback) }
-        })
+        if (isNew) {
+            logD("Starting new download task for URL: $key")
+            val cancel = fileDownloader.download(key, cacheFile, {
+                takeWaiters(key, download).forEach { it.start() }
+            }, { e ->
+                logE("URL download failed: $key, error: ${e.message}")
+                takeWaiters(key, download).forEach { postError(it.callback) }
+            })
+            synchronized(downloadTasks) { download.cancel = cancel }
+        } else {
+            logD("URL $key is already downloading, adding to wait list.")
+        }
+
+        // 只取消自己这一次请求，所有请求都取消了才中断下载
+        return {
+            synchronized(downloadTasks) {
+                if (download.waiters.remove(waiter) && download.waiters.isEmpty() && downloadTasks[key] === download) {
+                    downloadTasks.remove(key)
+                    download.cancel?.invoke()
+                }
+            }
+        }
+    }
+
+    private fun takeWaiters(key: String, download: Download): List<DownloadWaiter> {
+        synchronized(downloadTasks) {
+            if (downloadTasks[key] === download) downloadTasks.remove(key)
+            val waiters = download.waiters.toList()
+            download.waiters.clear()
+            return waiters
+        }
     }
 
     @JvmOverloads
@@ -517,6 +544,39 @@ class SVGAParser(context: Context?) {
         reqWidth: Int = mFrameWidth,
         reqHeight: Int = mFrameHeight
     ) {
+        var completion = callback
+        // 要拿音频文件回调的请求各自解析，其余同一文件同一尺寸只解析一次
+        if (playCallback == null) {
+            val flightKey = memoryKey(cacheKey, reqWidth, reqHeight)
+            val joined = synchronized(inFlight) {
+                val waiting = inFlight[flightKey]
+                if (waiting != null) {
+                    waiting.add(callback)
+                } else {
+                    inFlight[flightKey] = mutableListOf(callback)
+                }
+                waiting != null
+            }
+            if (joined) {
+                if (closeInputStream) {
+                    try {
+                        inputStream?.close()
+                    } catch (_: Exception) {
+                    }
+                }
+                if (priority > 0) updateTaskPriority(cacheKey, priority)
+                return
+            }
+            completion = object : ParseCompletion {
+                override fun onComplete(videoItem: SVGAVideoEntity) {
+                    takeInFlight(flightKey).forEach { it?.onComplete(videoItem) }
+                }
+
+                override fun onError() {
+                    takeInFlight(flightKey).forEach { it?.onError() }
+                }
+            }
+        }
         logD("Submitting DecodeTask. Key: $cacheKey, File: ${file?.name}, Stream: ${inputStream != null}, Priority: $priority")
         decodeQueue.offer(
             DecodeTask(
@@ -524,7 +584,7 @@ class SVGAParser(context: Context?) {
                 file,
                 inputStream,
                 cacheKey,
-                callback,
+                completion,
                 playCallback,
                 alias,
                 priority,
@@ -533,6 +593,10 @@ class SVGAParser(context: Context?) {
                 reqHeight
             )
         )
+    }
+
+    private fun takeInFlight(key: String): List<ParseCompletion?> {
+        return synchronized(inFlight) { inFlight.remove(key) } ?: emptyList()
     }
 
     private fun decodeFileFlow(task: DecodeTask) {
@@ -622,6 +686,9 @@ class SVGAParser(context: Context?) {
             postError(task.callback)
         } catch (e: OutOfMemoryError) {
             logE("decodeFileFlow ran out of memory for ${task.cacheKey}: ${e.message}")
+            postError(task.callback)
+        } catch (e: Throwable) {
+            logE("decodeFileFlow crashed for ${task.cacheKey}: ${e.message}")
             postError(task.callback)
         } finally {
             try {
