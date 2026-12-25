@@ -29,7 +29,7 @@ class SVGADynamicEntity {
     internal var dynamicDrawer: HashMap<String, (canvas: Canvas, frameIndex: Int) -> Boolean> = hashMapOf()
 
     //点击事件回调map
-    internal var mClickMap: LinkedHashMap<String, IntArray> = linkedMapOf()
+    internal var mClickMap : HashMap<String, IntArray> = hashMapOf()
     internal var dynamicIClickArea: HashMap<String, IClickAreaListener> = hashMapOf()
 
     internal var dynamicDrawerSized: HashMap<String, (canvas: Canvas, frameIndex: Int, width: Int, height: Int) -> Boolean> = hashMapOf()
@@ -37,20 +37,12 @@ class SVGADynamicEntity {
 
     internal var isTextDirty = false
 
-    internal var onUpdate: (() -> Unit)? = null
-
-    private fun notifyUpdate() {
-        onUpdate?.invoke()
-    }
-
     fun setHidden(value: Boolean, forKey: String) {
         this.dynamicHidden.put(forKey, value)
-        notifyUpdate()
     }
 
     fun setDynamicImage(bitmap: Bitmap, forKey: String) {
         this.dynamicImage.put(forKey, bitmap)
-        notifyUpdate()
     }
 
     fun setDynamicImage(url: String, forKey: String) {
@@ -83,64 +75,66 @@ class SVGADynamicEntity {
         this.isTextDirty = true
         this.dynamicText.put(forKey, text)
         this.dynamicTextPaint.put(forKey, textPaint)
-        notifyUpdate()
     }
 
     fun setDynamicText(layoutText: StaticLayout, forKey: String) {
         this.isTextDirty = true
         this.dynamicStaticLayoutText.put(forKey, layoutText)
-        notifyUpdate()
     }
 
     fun setDynamicText(layoutText: BoringLayout, forKey: String) {
         this.isTextDirty = true
         BoringLayout.isBoring(layoutText.text,layoutText.paint)?.let {
             this.dynamicBoringLayoutText.put(forKey,layoutText)
-            notifyUpdate()
         }
     }
 
     fun setDynamicDrawer(drawer: (canvas: Canvas, frameIndex: Int) -> Boolean, forKey: String) {
         this.dynamicDrawer.put(forKey, drawer)
-        notifyUpdate()
     }
 
     fun setClickArea(clickKey: List<String>) {
         for(itemKey in clickKey){
             dynamicIClickArea.put(itemKey,object : IClickAreaListener {
                 override fun onResponseArea(key: String, x0: Int, y0: Int, x1: Int, y1: Int) {
-                    putClickArea(key, x0, y0, x1, y1)
+                    mClickMap.let {
+                        if(it.get(key) == null){
+                            it.put(key, intArrayOf(x0,y0,x1,y1))
+                        }else{
+                            it.get(key)?.let {
+                                it[0] = x0
+                                it[1] = y0
+                                it[2] = x1
+                                it[3] = y1
+                            }
+                        }
+                    }
                 }
             })
         }
-        notifyUpdate()
     }
 
     fun setClickArea(clickKey: String) {
         dynamicIClickArea.put(clickKey, object : IClickAreaListener {
             override fun onResponseArea(key: String, x0: Int, y0: Int, x1: Int, y1: Int) {
-                putClickArea(key, x0, y0, x1, y1)
+                mClickMap.let {
+                    if (it.get(key) == null) {
+                        it.put(key, intArrayOf(x0, y0, x1, y1))
+                    } else {
+                        it.get(key)?.let {
+                            it[0] = x0
+                            it[1] = y0
+                            it[2] = x1
+                            it[3] = y1
+                        }
+                    }
+                }
             }
         })
-        notifyUpdate()
     }
 
     fun setDynamicDrawerSized(drawer: (canvas: Canvas, frameIndex: Int, width: Int, height: Int) -> Boolean, forKey: String) {
         this.dynamicDrawerSized.put(forKey, drawer)
-        notifyUpdate()
-    }
-
-    private fun putClickArea(key: String, x0: Int, y0: Int, x1: Int, y1: Int) {
-        val left = minOf(x0, x1)
-        val top = minOf(y0, y1)
-        val right = maxOf(x0, x1)
-        val bottom = maxOf(y0, y1)
-        val area = mClickMap.remove(key) ?: IntArray(4)
-        area[0] = left
-        area[1] = top
-        area[2] = right
-        area[3] = bottom
-        mClickMap[key] = area
     }
 
     fun clearDynamicObjects() {

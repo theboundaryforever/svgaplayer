@@ -10,8 +10,9 @@ import kotlin.math.min
  * 按正在播放的 View 决定解码尺寸。调用方不用传宽高。
  */
 internal object SVGADecodeSize {
+    private const val MAX_SIDE = 720
+
     fun resolve(view: View, onReady: (Int, Int) -> Unit) {
-        SVGADeviceProfile.install(view.context)
         if (Looper.myLooper() == Looper.getMainLooper()) {
             resolveOnMain(view, onReady)
         } else {
@@ -30,16 +31,10 @@ internal object SVGADecodeSize {
             return
         }
         val listener = object : ViewTreeObserver.OnPreDrawListener {
-            private var done = false
-
             override fun onPreDraw(): Boolean {
-                // 挂载后原来的 observer 会失效，要从当前的 observer 上移除
-                val current = view.viewTreeObserver
-                if (current.isAlive) {
-                    current.removeOnPreDrawListener(this)
+                if (observer.isAlive) {
+                    observer.removeOnPreDrawListener(this)
                 }
-                if (done) return true
-                done = true
                 val size = read(view) ?: fallback(view)
                 onReady(size.first, size.second)
                 return true
@@ -57,7 +52,7 @@ internal object SVGADecodeSize {
 
     private fun fallback(view: View): Pair<Int, Int> {
         val metrics = view.resources.displayMetrics
-        val side = min(metrics.widthPixels, metrics.heightPixels).coerceAtMost(SVGADeviceProfile.maxDecodeSide).coerceAtLeast(1)
+        val side = min(metrics.widthPixels, metrics.heightPixels).coerceAtMost(MAX_SIDE).coerceAtLeast(1)
         return side to side
     }
 
@@ -65,9 +60,8 @@ internal object SVGADecodeSize {
 
     private fun cap(width: Int, height: Int): Pair<Int, Int> {
         val longSide = max(width, height)
-        val maxSide = SVGADeviceProfile.maxDecodeSide
-        if (longSide <= maxSide) return width to height
-        val scale = maxSide.toFloat() / longSide.toFloat()
+        if (longSide <= MAX_SIDE) return width to height
+        val scale = MAX_SIDE.toFloat() / longSide.toFloat()
         return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
     }
 }
