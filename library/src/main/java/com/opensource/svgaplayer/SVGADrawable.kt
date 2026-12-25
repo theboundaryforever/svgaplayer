@@ -34,9 +34,18 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
 
     private val drawer = SVGACanvasDrawer(videoItem, dynamicItem)
 
+    init {
+        dynamicItem.onUpdate = { invalidateSelf() }
+    }
+
     override fun draw(canvas: Canvas) {
         if (cleared) {
             return
+        }
+
+        // 直接 setImageDrawable 的用法不经过 setVideoItem，图片在首次绘制时按画布尺寸解码
+        if (videoItem.needsImageDecode) {
+            videoItem.decodeForView(canvas.width, canvas.height) { invalidateSelf() }
         }
 
         if (canvas != null) {
@@ -81,6 +90,7 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
     }
 
     fun stop() {
+        // 停掉后清状态，重新播放时音频能再次触发
         videoItem.audioList.forEach { audio ->
             audio.playID?.let {
                 if (SVGASoundManager.isInit()) {
@@ -90,19 +100,11 @@ class SVGADrawable(val videoItem: SVGAVideoEntity, val dynamicItem: SVGADynamicE
                 }
             }
         }
+        drawer.resetAudio()
     }
 
     fun clear() {
-        videoItem.audioList.forEach { audio ->
-            audio.playID?.let {
-                if (SVGASoundManager.isInit()) {
-                    SVGASoundManager.stop(it)
-                } else {
-                    videoItem.soundPool?.stop(it)
-                }
-            }
-            audio.playID = null
-        }
-        videoItem.clear()
+        stop()
+        drawer.release()
     }
 }

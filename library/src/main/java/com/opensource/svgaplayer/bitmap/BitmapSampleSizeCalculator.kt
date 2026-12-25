@@ -9,25 +9,22 @@ import android.graphics.BitmapFactory
 internal object BitmapSampleSizeCalculator {
 
     fun calculate(options: BitmapFactory.Options, reqWidth: Int, reqHeight: Int): Int {
-        // Raw height and width of image
-        val (height: Int, width: Int) = options.run { outHeight to outWidth }
+        val height = options.outHeight
+        val width = options.outWidth
+        if (reqHeight <= 0 || reqWidth <= 0 || height <= 0 || width <= 0) return 1
         var inSampleSize = 1
-
-        if (reqHeight <= 0 || reqWidth <= 0) {
-            return inSampleSize
+        while (height / (inSampleSize * 2) >= reqHeight && width / (inSampleSize * 2) >= reqWidth) {
+            inSampleSize *= 2
         }
-        if (height > reqHeight || width > reqWidth) {
-
-            val halfHeight: Int = height / 2
-            val halfWidth: Int = width / 2
-
-            // Calculate the largest inSampleSize value that is a power of 2 and keeps both
-            // height and width larger than the requested height and width.
-            while (halfHeight / inSampleSize >= reqHeight && halfWidth / inSampleSize >= reqWidth) {
-                inSampleSize *= 2
+        val decodedWidth = width / inSampleSize
+        val decodedHeight = height / inSampleSize
+        val stillTooBig = decodedWidth >= reqWidth * 3 / 2 || decodedHeight >= reqHeight * 3 / 2
+        if (stillTooBig && maxOf(decodedWidth, decodedHeight) > 512) {
+            val next = inSampleSize * 2
+            if (width / next >= 1 && height / next >= 1) {
+                inSampleSize = next
             }
         }
-
         return inSampleSize
     }
 }

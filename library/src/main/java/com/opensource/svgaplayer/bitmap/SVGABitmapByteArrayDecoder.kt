@@ -10,6 +10,12 @@ import android.graphics.BitmapFactory
  */
 internal object SVGABitmapByteArrayDecoder : SVGABitmapDecoder<ByteArray>() {
 
+    override fun readBounds(data: ByteArray): Pair<Int, Int>? {
+        val header = ImageBounds.read(data) ?: return null
+        if (header.width <= 0 || header.height <= 0) return null
+        return header.width to header.height
+    }
+
     override fun onDecode(data: ByteArray, ops: BitmapFactory.Options): Bitmap? {
         return BitmapFactory.decodeByteArray(data, 0, data.count(), ops)
     }
