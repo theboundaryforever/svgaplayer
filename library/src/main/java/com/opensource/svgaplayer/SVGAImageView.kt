@@ -56,12 +56,15 @@ open class SVGAImageView @JvmOverloads constructor(
     private val mAnimatorUpdateListener = AnimatorUpdateListener(this)
     private var mStartFrame = 0
     private var mEndFrame = 0
+    private var mFrameStep = 1
     private var bindGeneration = 0
     private var playWhenReady = false
     private var pendingRange: SVGARange? = null
     private var pendingReverse = false
+    private var pendingStepFrame: Int? = null
 
     init {
+        SVGADeviceProfile.install(context)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR2) {
             this.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
         }
@@ -149,9 +152,11 @@ open class SVGAImageView @JvmOverloads constructor(
         mStartFrame = Math.max(0, range?.location ?: 0)
         val videoItem = drawable.videoItem
         mEndFrame = Math.min(videoItem.frames - 1, ((range?.location ?: 0) + (range?.length ?: Int.MAX_VALUE) - 1))
+        mFrameStep = SVGADeviceProfile.frameStep(videoItem.FPS)
         val animator = ValueAnimator.ofInt(mStartFrame, mEndFrame)
         animator.interpolator = LinearInterpolator()
-        animator.duration = ((mEndFrame - mStartFrame + 1) * (1000 / videoItem.FPS) / generateScale()).toLong()
+        val fps = videoItem.FPS.coerceAtLeast(1)
+        animator.duration = ((mEndFrame - mStartFrame + 1) * (1000 / fps) / generateScale()).toLong()
         animator.repeatCount = if (loops <= 0) 99999 else loops - 1
         animator.addUpdateListener(mAnimatorUpdateListener)
         animator.addListener(mAnimatorListener)
@@ -171,6 +176,13 @@ open class SVGAImageView @JvmOverloads constructor(
 
     private fun getSVGADrawable(): SVGADrawable? {
         return drawable as? SVGADrawable
+    }
+
+    private fun quantizeFrame(frame: Int): Int {
+        if (mFrameStep <= 1 || frame >= mEndFrame) return frame
+        val offset = (frame - mStartFrame).coerceAtLeast(0)
+        val quantized = mStartFrame + (offset / mFrameStep) * mFrameStep
+        return quantized.coerceAtMost(mEndFrame)
     }
 
     @Suppress("UNNECESSARY_SAFE_CALL")
@@ -197,7 +209,8 @@ open class SVGAImageView @JvmOverloads constructor(
 
     private fun onAnimatorUpdate(animator: ValueAnimator?) {
         val drawable = getSVGADrawable() ?: return
-        drawable.currentFrame = animator?.animatedValue as Int
+        val rawFrame = animator?.animatedValue as Int
+        drawable.currentFrame = quantizeFrame(rawFrame)
         val percentage = (drawable.currentFrame + 1).toDouble() / drawable.videoItem.frames.toDouble()
         callback?.onStep(drawable.currentFrame, percentage)
     }
@@ -226,6 +239,7 @@ open class SVGAImageView @JvmOverloads constructor(
         bindGeneration++
         playWhenReady = false
         pendingRange = null
+        pendingStepFrame = null
         getSVGADrawable()?.cleared = true
         getSVGADrawable()?.clear()
         setImageDrawable(null)
@@ -244,6 +258,7 @@ open class SVGAImageView @JvmOverloads constructor(
     fun stopAnimation(clear: Boolean) {
         playWhenReady = false
         pendingRange = null
+        pendingStepFrame = null
         mAnimator?.cancel()
         mAnimator?.removeAllListeners()
         mAnimator?.removeAllUpdateListeners()
@@ -267,23 +282,41 @@ open class SVGAImageView @JvmOverloads constructor(
             return
         }
         val dynamic = dynamicItem ?: SVGADynamicEntity()
+        pendingStepFrame = null
+        val drawable = SVGADrawable(videoItem, dynamic)
+        drawable.cleared = true
+        drawable.scaleType = scaleType
+        setImageDrawable(drawable)
+        if (previousDrawable != null && previousDrawable !== drawable) {
+            previousDrawable.clear()
+        }
         SVGADecodeSize.resolve(this) { width, height ->
-            if (generation != bindGeneration) return@resolve
+            if (generation != bindGeneration || getSVGADrawable() !== drawable) return@resolve
             videoItem.decodeForView(width, height) {
                 if (generation != bindGeneration || retainedItem !== videoItem) return@decodeForView
-                val drawable = SVGADrawable(videoItem, dynamic)
-                drawable.cleared = true
+                if (getSVGADrawable() !== drawable) return@decodeForView
+                val stepFrame = pendingStepFrame
+                val shouldPlay = playWhenReady
+                val range = pendingRange
+                val reverse = pendingReverse
+                pendingStepFrame = null
+                playWhenReady = false
+                pendingRange = null
                 drawable.scaleType = scaleType
-                setImageDrawable(drawable)
-                if (previousDrawable != null && previousDrawable !== getSVGADrawable()) {
-                    previousDrawable.clear()
+                if (stepFrame != null) {
+                    drawable.currentFrame = stepFrame
+                    drawable.cleared = false
                 }
-                if (playWhenReady) {
-                    val range = pendingRange
-                    val reverse = pendingReverse
-                    playWhenReady = false
-                    pendingRange = null
+                if (shouldPlay) {
                     startAnimation(range, reverse)
+                    if (stepFrame != null && stepFrame > 0) {
+                        mAnimator?.let {
+                            val frames = videoItem.frames.coerceAtLeast(1).toFloat()
+                            it.currentPlayTime = (stepFrame / frames * it.duration).toLong()
+                        }
+                    }
+                } else if (!drawable.cleared) {
+                    drawable.invalidateSelf()
                 }
             }
         }
@@ -297,22 +330,34 @@ open class SVGAImageView @JvmOverloads constructor(
     }
 
     fun stepToFrame(frame: Int, andPlay: Boolean) {
+        val drawable = getSVGADrawable()
+        if (drawable == null) {
+            if (retainedItem != null) {
+                pendingStepFrame = frame.coerceAtLeast(0)
+                pendingRange = null
+                pendingReverse = false
+                playWhenReady = andPlay
+            }
+            return
+        }
         pauseAnimation()
-        val drawable = getSVGADrawable() ?: return
         drawable.currentFrame = frame
+        drawable.cleared = false
         if (andPlay) {
             startAnimation()
             mAnimator?.let {
-                it.currentPlayTime = (Math.max(0.0f, Math.min(1.0f, (frame.toFloat() / drawable.videoItem.frames.toFloat()))) * it.duration).toLong()
+                val frames = drawable.videoItem.frames.coerceAtLeast(1).toFloat()
+                it.currentPlayTime = (frame.coerceAtLeast(0) / frames * it.duration).toLong()
             }
         }
     }
 
     fun stepToPercentage(percentage: Double, andPlay: Boolean) {
-        val drawable = drawable as? SVGADrawable ?: return
-        var frame = (drawable.videoItem.frames * percentage).toInt()
-        if (frame >= drawable.videoItem.frames && frame > 0) {
-            frame = drawable.videoItem.frames - 1
+        val item = getSVGADrawable()?.videoItem ?: retainedItem ?: return
+        if (item.frames <= 0) return
+        var frame = (item.frames * percentage).toInt()
+        if (frame >= item.frames && frame > 0) {
+            frame = item.frames - 1
         }
         stepToFrame(frame, andPlay)
     }
@@ -327,12 +372,17 @@ open class SVGAImageView @JvmOverloads constructor(
             return super.onTouchEvent(event)
         }
         val drawable = getSVGADrawable() ?: return super.onTouchEvent(event)
-        for ((key, value) in drawable.dynamicItem.mClickMap) {
-            if (event.x >= value[0] && event.x <= value[2] && event.y >= value[1] && event.y <= value[3]) {
-                mItemClickAreaListener?.let {
-                    it.onClick(key)
-                    return true
-                }
+        val clickAreas = drawable.dynamicItem.mClickMap
+        if (clickAreas.isEmpty()) return super.onTouchEvent(event)
+        val x = event.x - paddingLeft
+        val y = event.y - paddingTop
+        val keys = clickAreas.keys.toList()
+        for (index in keys.size - 1 downTo 0) {
+            val key = keys[index]
+            val value = clickAreas[key] ?: continue
+            if (x >= value[0] && x <= value[2] && y >= value[1] && y <= value[3]) {
+                mItemClickAreaListener?.onClick(key)
+                return true
             }
         }
 

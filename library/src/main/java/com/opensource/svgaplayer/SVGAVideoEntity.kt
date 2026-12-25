@@ -73,7 +73,7 @@ class SVGAVideoEntity {
     private var imagesDecoded = false
     private var requestedWidth = 0
     private var requestedHeight = 0
-    private var pendingMovieImages: Map<String, ByteString>? = null
+    private var pendingMovieImages: MutableMap<String, ByteString>? = null
     private var pendingJsonImages: JSONObject? = null
     private var mPlayCallback: SVGAParser.PlayCallback?=null
     private lateinit var mCallback: () -> Unit
@@ -172,20 +172,13 @@ class SVGAVideoEntity {
         this.mCacheDir = cacheDir
         entity.params?.let(this::setupByMovie)
         resetSprites(entity)
-        if (frameWidth > 0 && frameHeight > 0) {
-            try {
-                parserImages(entity)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } catch (e: OutOfMemoryError) {
-                e.printStackTrace()
-            }
-            imagesDecoded = true
-        } else {
-            pendingMovieImages = entity.images?.takeIf { it.isNotEmpty() }
-            imagesDecoded = pendingMovieImages == null
-        }
-        this.movieItem = withoutImageBytes(entity)
+        // 只拿走图片字节的引用，不在构造期间解码。构造返回后 MovieEntity
+        //（含全部帧对象）即可回收，再按张解码并丢掉压缩数据。
+        val images = LinkedHashMap(entity.images ?: emptyMap())
+        this.movieItem = movieKeepingAudio(entity, images)
+        stripAudio(images)
+        pendingMovieImages = images.takeIf { it.isNotEmpty() }
+        imagesDecoded = pendingMovieImages == null
     }
 
     private fun setupByMovie(movieParams: MovieParams) {
@@ -196,7 +189,27 @@ class SVGAVideoEntity {
         frames = movieParams.frames ?: 0
     }
 
+    internal val needsImageDecode: Boolean
+        get() = synchronized(decodeLock) { !imagesDecoded && !decoding }
+
+    /**
+     * 尺寸已经确定时在这里解码。调用点在 [SVGAVideoEntity] 构造返回之后，
+     * 原始 MovieEntity 已经不可达。
+     */
+    internal fun decodeImages() {
+        val start = synchronized(decodeLock) {
+            if (imagesDecoded || decoding || mFrameWidth <= 0 || mFrameHeight <= 0) {
+                false
+            } else {
+                decoding = true
+                true
+            }
+        }
+        if (start) runDeferredDecode()
+    }
+
     internal fun prepare(callback: () -> Unit, playCallback: SVGAParser.PlayCallback?) {
+        decodeImages()
         mCallback = callback
         mPlayCallback = playCallback
         if (movieItem == null) {
@@ -217,7 +230,7 @@ class SVGAVideoEntity {
         val imgJson = json.optJSONObject("images") ?: return
         val sources = ArrayList<ImageSource>()
         imgJson.keys().forEach { imgKey ->
-            val request = decodeRequest(imgKey) ?: return@forEach
+            val request = decodeRequest(imgKey)
             val filePath = generateBitmapFilePath(imgJson[imgKey].toString(), imgKey)
             if (filePath.isEmpty()) {
                 return@forEach
@@ -227,7 +240,6 @@ class SVGAVideoEntity {
             sources.add(
                 ImageSource(
                     storeKey,
-                    null,
                     filePath,
                     request.first,
                     request.second,
@@ -272,7 +284,7 @@ class SVGAVideoEntity {
 
     /**
      * 调用方没传解码尺寸时，图片先留着。控件绑上来之后按控件像素解，
-     * 麦位头饰就不会按画布长边顶到 720。
+     * 麦位头饰就不会按画布长边顶到 2048。
      * 已经解过的实体直接复用，避免同一个缓存对象按两个尺寸各解一份。
      */
     internal fun decodeForView(width: Int, height: Int, onReady: () -> Unit) {
@@ -299,12 +311,23 @@ class SVGAVideoEntity {
     }
 
     private fun runDeferredDecode() {
-        val (width, height) = synchronized(decodeLock) { requestedWidth to requestedHeight }
-        mFrameWidth = width
-        mFrameHeight = height
-        imageTargets = buildImageTargets()
-        measureBudget()
+        if (SVGADeviceProfile.lowEnd) {
+            synchronized(lowEndDecodeLock) {
+                runDeferredDecodeLocked()
+            }
+            return
+        }
+        runDeferredDecodeLocked()
+    }
+
+    private fun runDeferredDecodeLocked() {
         try {
+            synchronized(decodeLock) {
+                if (requestedWidth > 0) mFrameWidth = requestedWidth
+                if (requestedHeight > 0) mFrameHeight = requestedHeight
+            }
+            imageTargets = buildImageTargets()
+            measureBudget()
             pendingMovieImages?.let { parserImages(it) }
             if (pendingMovieImages == null) {
                 pendingJsonImages?.let { images ->
@@ -315,17 +338,18 @@ class SVGAVideoEntity {
             error.printStackTrace()
         } catch (error: OutOfMemoryError) {
             error.printStackTrace()
+        } finally {
+            val waiters = synchronized(decodeLock) {
+                imagesDecoded = true
+                decoding = false
+                pendingMovieImages = null
+                pendingJsonImages = null
+                val copy = decodeWaiters.toList()
+                decodeWaiters.clear()
+                copy
+            }
+            dispatchReady(waiters)
         }
-        val waiters = synchronized(decodeLock) {
-            imagesDecoded = true
-            decoding = false
-            pendingMovieImages = null
-            pendingJsonImages = null
-            val copy = decodeWaiters.toList()
-            decodeWaiters.clear()
-            copy
-        }
-        dispatchReady(waiters)
     }
 
     private fun dispatchReady(callbacks: List<() -> Unit>) {
@@ -339,24 +363,25 @@ class SVGAVideoEntity {
 
     private fun capToMaxSide(width: Int, height: Int): Pair<Int, Int> {
         val longSide = max(width, height)
-        if (longSide <= MAX_DECODE_SIDE) return width to height
-        val scale = MAX_DECODE_SIDE.toFloat() / longSide.toFloat()
+        val maxSide = SVGADeviceProfile.maxDecodeSide
+        if (longSide <= maxSide) return width to height
+        val scale = maxSide.toFloat() / longSide.toFloat()
         return (width * scale).toInt().coerceAtLeast(1) to (height * scale).toInt().coerceAtLeast(1)
     }
 
     private fun displaySize(): Pair<Int, Int> {
+        val maxSide = SVGADeviceProfile.maxDecodeSide
         val sourceWidth = if (mFrameWidth > 0) mFrameWidth else videoSize.width.toInt()
         val sourceHeight = if (mFrameHeight > 0) mFrameHeight else videoSize.height.toInt()
-        if (sourceWidth <= 0 || sourceHeight <= 0) return MAX_DECODE_SIDE to MAX_DECODE_SIDE
+        if (sourceWidth <= 0 || sourceHeight <= 0) return maxSide to maxSide
         val longSide = maxOf(sourceWidth, sourceHeight)
-        if (longSide <= MAX_DECODE_SIDE) return sourceWidth to sourceHeight
-        val scale = MAX_DECODE_SIDE.toFloat() / longSide.toFloat()
+        if (longSide <= maxSide) return sourceWidth to sourceHeight
+        val scale = maxSide.toFloat() / longSide.toFloat()
         return (sourceWidth * scale).toInt().coerceAtLeast(1) to (sourceHeight * scale).toInt().coerceAtLeast(1)
     }
 
-    private fun decodeRequest(imageKey: String): Pair<Int, Int>? {
-        if (imageTargets.isEmpty()) return displaySize()
-        return imageTargets[bitmapKey(imageKey)]
+    private fun decodeRequest(imageKey: String): Pair<Int, Int> {
+        return imageTargets[bitmapKey(imageKey)] ?: displaySize()
     }
 
     private fun bitmapKey(imageKey: String): String {
@@ -384,13 +409,13 @@ class SVGAVideoEntity {
             if (key.isEmpty()) return@spriteLoop
             val storeKey = bitmapKey(key)
             val isMatte = key.endsWith(".matte")
-            sprite.frames.forEachIndexed frameLoop@{ frameIndex, frame ->
-                if (!isMatte && frame.alpha <= 0.0) return@frameLoop
-                val frameScaleX = hypot(frame.transformA.toDouble(), frame.transformB.toDouble())
-                val frameScaleY = hypot(frame.transformC.toDouble(), frame.transformD.toDouble())
-                val width = (frame.layout.width * frameScaleX * scaleX).toInt()
-                val height = (frame.layout.height * frameScaleY * scaleY).toInt()
-                if (width <= 0 || height <= 0) return@frameLoop
+            for (frameIndex in 0 until sprite.frameCount) {
+                if (!isMatte && sprite.alphaAt(frameIndex) <= 0f) continue
+                val frameScaleX = hypot(sprite.transformAAt(frameIndex).toDouble(), sprite.transformBAt(frameIndex).toDouble())
+                val frameScaleY = hypot(sprite.transformCAt(frameIndex).toDouble(), sprite.transformDAt(frameIndex).toDouble())
+                val width = (sprite.layoutWidthAt(frameIndex) * frameScaleX * scaleX).toInt()
+                val height = (sprite.layoutHeightAt(frameIndex) * frameScaleY * scaleY).toInt()
+                if (width <= 0 || height <= 0) continue
                 visibility.getOrPut(storeKey) { BitSet() }.set(frameIndex)
                 val targetWidth = width.coerceAtMost(viewWidth).coerceAtLeast(1)
                 val targetHeight = height.coerceAtMost(viewHeight).coerceAtLeast(1)
@@ -406,30 +431,22 @@ class SVGAVideoEntity {
         return result
     }
 
-    private fun parserImages(obj: MovieEntity) {
-        val images = obj.images ?: return
-        parserImages(images)
-    }
-
-    private fun parserImages(images: Map<String, ByteString>) {
-        val sources = ArrayList<ImageSource>()
-        images.forEach { (key, value) ->
-            val request = decodeRequest(key) ?: return@forEach
-            val bytes = value.toDecodeBytes()
-            if (bytes.size < 4 || isAudioBytes(bytes)) {
+    private fun parserImages(images: MutableMap<String, ByteString>) {
+        if (images.isEmpty()) return
+        val sources = ArrayList<ImageSource>(images.size)
+        val headerBuffer = ByteArray(64 * 1024)
+        images.keys.toList().forEach { key ->
+            val value = images[key] ?: return@forEach
+            if (value.size < 4 || isAudioPrefix(value)) {
+                images.remove(key)
                 return@forEach
             }
-            val header = ImageBounds.read(bytes)
-            val filePath = try {
-                generateBitmapFilePath(value.utf8(), key)
-            } catch (error: Exception) {
-                ""
-            }
+            val request = decodeRequest(key)
+            val header = readHeader(value, headerBuffer)
             sources.add(
                 ImageSource(
                     key,
-                    bytes,
-                    filePath,
+                    imageFileName(value, key),
                     request.first,
                     request.second,
                     imageConfig(header),
@@ -439,19 +456,47 @@ class SVGAVideoEntity {
                 )
             )
         }
-        loadImages(sources)
+        loadImages(sources, images)
     }
 
-    private fun withoutImageBytes(entity: MovieEntity): MovieEntity? {
+    private fun readHeader(value: ByteString, buffer: ByteArray): ImageBounds.Header? {
+        val count = minOf(value.size, buffer.size)
+        if (count <= 0) return null
+        value.asByteBuffer().get(buffer, 0, count)
+        return ImageBounds.read(buffer, count)
+    }
+
+    /**
+     * 内嵌的 PNG / JPEG 不是文件名。只对短文本走磁盘查找，避免把整张图解成字符串。
+     */
+    private fun imageFileName(value: ByteString, key: String): String {
+        if (value.size == 0 || value.size > 512) return ""
+        val first = value[0].toInt() and 0xFF
+        if (first < 0x20 || first > 0x7E) return ""
+        return try {
+            generateBitmapFilePath(value.utf8(), key)
+        } catch (error: Exception) {
+            ""
+        }
+    }
+
+    private fun movieKeepingAudio(entity: MovieEntity, images: Map<String, ByteString>): MovieEntity? {
         val audios = entity.audios
         if (audios.isNullOrEmpty()) return null
         val audioImages = HashMap<String, ByteString>()
-        entity.images?.forEach { (key, value) ->
+        images.forEach { (key, value) ->
             if (value.size >= 3 && isAudioPrefix(value)) {
                 audioImages[key] = value
             }
         }
         return MovieEntity(entity.version, entity.params, audioImages, emptyList(), audios)
+    }
+
+    private fun stripAudio(images: MutableMap<String, ByteString>) {
+        val audioKeys = images.entries.mapNotNull { (key, value) ->
+            if (value.size >= 3 && isAudioPrefix(value)) key else null
+        }
+        audioKeys.forEach { images.remove(it) }
     }
 
     private fun isAudioPrefix(value: ByteString): Boolean {
@@ -689,18 +734,6 @@ class SVGAVideoEntity {
         }
     }
 
-    private fun isAudioBytes(bytes: ByteArray): Boolean {
-        if (bytes.size < 3) return false
-        val id3 = bytes[0].toInt() == 73 && bytes[1].toInt() == 68 && bytes[2].toInt() == 51
-        val mp3 = bytes[0].toInt() == -1 && bytes[1].toInt() == -5 && bytes[2].toInt() == -108
-        return id3 || mp3
-    }
-
-    /**
-     * 只解码开头紧接着几帧会出现的图层，其余先留压缩数据，播放靠近时再解（见 [onFrame]）。
-     * 不是全程可见的图层都保留一份压缩数据，Bitmap 释放后还能重新解码；
-     * 全程可见的图层不保留，省掉这份重复占用。
-     */
     /**
      * 图片太多时的总量控制：如果所有图按目标尺寸解码后的总像素超过常驻上限，
      * 说明它们同时出现在画面上时淘汰谁都救不回来，只能按比例整体缩小解码尺寸，
@@ -713,8 +746,9 @@ class SVGAVideoEntity {
             val bytesPerPixel = if (source.config == Bitmap.Config.RGB_565) 2L else 4L
             totalBytes += source.reqWidth.toLong() * source.reqHeight.toLong() * bytesPerPixel
         }
-        if (totalBytes <= MAX_RESIDENT_BYTES) return
-        val scale = sqrt(MAX_RESIDENT_BYTES.toDouble() / totalBytes.toDouble())
+        val residentLimit = SVGADeviceProfile.maxResidentBytes
+        if (totalBytes <= residentLimit) return
+        val scale = sqrt(residentLimit.toDouble() / totalBytes.toDouble())
         sources.forEach { source ->
             if (source.reqWidth <= 0 || source.reqHeight <= 0) return@forEach
             source.reqWidth = (source.reqWidth * scale).toInt().coerceAtLeast(1)
@@ -733,7 +767,7 @@ class SVGAVideoEntity {
      * 内存控制只在解码前做：按图层实际显示尺寸定解码目标（[buildImageTargets]），
      * 图片太多时整体降分辨率（[fitSourcesToBudget]），把总量压在上限内。
      */
-    private fun loadImages(sources: List<ImageSource>) {
+    private fun loadImages(sources: List<ImageSource>, images: MutableMap<String, ByteString>? = null) {
         val started = SystemClock.elapsedRealtime()
         if (sources.isEmpty()) {
             logImageMemory(0, started)
@@ -741,26 +775,70 @@ class SVGAVideoEntity {
         }
         fitSourcesToBudget(sources)
         sources.forEach { source -> visibilityByKey[source.key] = source.visibility }
-        val decoded = decodeParallel(sources.map { source -> source.key to { decodeSource(source) } })
+        val decoded = decodeParallel(sources.map { source ->
+            source.key to {
+                decodeImage(
+                    images?.let { takeImageBytes(it, source.key) },
+                    source.filePath,
+                    source.reqWidth,
+                    source.reqHeight,
+                    source.config,
+                    source.srcWidth,
+                    source.srcHeight
+                )
+            }
+        })
         synchronized(imageLock) {
             decoded.forEach { (key, bitmap) -> imageMap[key] = bitmap }
+        }
+        if (images != null) {
+            synchronized(images) { images.clear() }
         }
         logImageMemory(sources.size, started)
     }
 
-    private fun decodeSource(source: ImageSource): Bitmap? {
-        return decodeImage(
-            source.bytes,
-            source.filePath,
-            source.reqWidth,
-            source.reqHeight,
-            source.config,
-            source.srcWidth,
-            source.srcHeight
-        )
+    private fun takeImageBytes(images: MutableMap<String, ByteString>, key: String): ByteArray? {
+        val value = synchronized(images) { images.remove(key) } ?: return null
+        return value.toDecodeBytes()
     }
 
     private fun decodeImage(
+        bytes: ByteArray?,
+        filePath: String,
+        reqWidth: Int,
+        reqHeight: Int,
+        config: Bitmap.Config,
+        srcWidth: Int,
+        srcHeight: Int
+    ): Bitmap? {
+        decodeBitmapSafely(bytes, filePath, reqWidth, reqHeight, config, srcWidth, srcHeight)?.let { return it }
+        val halfWidth = reqWidth / 2
+        val halfHeight = reqHeight / 2
+        if (halfWidth < 1 || halfHeight < 1) return null
+        return decodeBitmapSafely(bytes, filePath, halfWidth, halfHeight, config, srcWidth, srcHeight)
+    }
+
+    private fun decodeBitmapSafely(
+        bytes: ByteArray?,
+        filePath: String,
+        reqWidth: Int,
+        reqHeight: Int,
+        config: Bitmap.Config,
+        srcWidth: Int,
+        srcHeight: Int
+    ): Bitmap? {
+        return try {
+            decodeBitmap(bytes, filePath, reqWidth, reqHeight, config, srcWidth, srcHeight)
+        } catch (error: Exception) {
+            error.printStackTrace()
+            null
+        } catch (error: OutOfMemoryError) {
+            error.printStackTrace()
+            null
+        }
+    }
+
+    private fun decodeBitmap(
         bytes: ByteArray?,
         filePath: String,
         reqWidth: Int,
@@ -780,9 +858,12 @@ class SVGAVideoEntity {
 
     private fun decodeParallel(jobs: List<Pair<String, () -> Bitmap?>>): Map<String, Bitmap> {
         if (jobs.isEmpty()) return emptyMap()
-        if (jobs.size == 1) {
-            val bitmap = decodeQuietly(jobs[0].second) ?: return emptyMap()
-            return mapOf(jobs[0].first to bitmap)
+        if (jobs.size == 1 || SVGADeviceProfile.lowEnd) {
+            val result = LinkedHashMap<String, Bitmap>()
+            jobs.forEach { (key, decode) ->
+                decodeQuietly(decode)?.let { result[key] = it }
+            }
+            return result
         }
         val result = ConcurrentHashMap<String, Bitmap>()
         val latch = CountDownLatch(jobs.size)
@@ -815,55 +896,18 @@ class SVGAVideoEntity {
         }
     }
 
-    private fun visibleIn(bits: BitSet, start: Int, endInclusive: Int): Boolean {
-        if (bits.isEmpty) return false
-        val lastFrame = frames - 1
-        if (lastFrame < 0) return false
-        val from = start.coerceAtLeast(0)
-        if (from <= lastFrame) {
-            val found = bits.nextSetBit(from)
-            if (found >= 0 && found <= minOf(endInclusive, lastFrame)) return true
-        }
-        if (endInclusive >= frames) {
-            val found = bits.nextSetBit(0)
-            if (found >= 0 && found <= endInclusive - frames) return true
-        }
-        return false
-    }
-
-    /**
-     * 预取提前量。逐帧图序列每帧一张新图，窗口有几帧就多常驻几张全屏 Bitmap，
-     * 所以只提前几帧——够两路并行解码跑在播放前面即可。
-     */
-    private fun lookaheadFrames(): Int = (FPS / 4).coerceIn(3, 6)
-
+    /** 图片一次性全部解码，缓存记账按所有图层目标尺寸之和估算。 */
     private fun measureBudget() {
-        if (imageVisibility.isEmpty() || frames <= 0) {
-            retainedBudget = 1
-            return
+        var total = 0L
+        imageTargets.values.forEach { target ->
+            total += target.first.toLong() * target.second.toLong() * 4L
         }
-        val window = lookaheadFrames()
-        val step = (window / 2).coerceAtLeast(1)
-        var peak = 0L
-        var frame = 0
-        while (frame < frames) {
-            var sum = 0L
-            imageVisibility.forEach { (key, bits) ->
-                if (bits.isEmpty || !visibleIn(bits, frame, frame + window)) return@forEach
-                val target = imageTargets[key] ?: return@forEach
-                sum += target.first.toLong() * target.second.toLong() * 4L
-            }
-            if (sum > peak) peak = sum
-            frame += step
-        }
-        // 常驻有硬上限，账面峰值也按上限报，保证 Parser 的内存缓存记账不被低估
-        retainedBudget = peak.coerceAtMost(MAX_RESIDENT_BYTES.toLong())
-            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(1)
+        retainedBudget = total.coerceAtMost(SVGADeviceProfile.maxResidentBytes.toLong())
+            .toInt().coerceAtLeast(1)
     }
 
     private class ImageSource(
         val key: String,
-        val bytes: ByteArray?,
         val filePath: String,
         var reqWidth: Int,
         var reqHeight: Int,
@@ -874,11 +918,8 @@ class SVGAVideoEntity {
     )
 
     private companion object {
-        private const val MAX_DECODE_SIDE = 720
-
-        /** 单个动画所有图片按目标尺寸解码后的总量上限，超过时整体降分辨率（见 fitSourcesToBudget）。 */
-        private const val MAX_RESIDENT_BYTES = 24 * 1024 * 1024
         private const val SHARED_SOUND_STREAMS = 4
+        private val lowEndDecodeLock = Any()
         private val imageThreadNum = AtomicInteger(0)
         private val imageDecodeExecutor = Executors.newFixedThreadPool(2) { runnable ->
             Thread(runnable, "SVGA-Bitmap-${imageThreadNum.getAndIncrement()}").apply { isDaemon = true }

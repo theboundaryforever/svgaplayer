@@ -3,7 +3,6 @@ package com.opensource.svgaplayer
 import android.R.attr.height
 import android.R.attr.width
 import android.content.Context
-import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +14,7 @@ import okhttp3.*
 import org.json.JSONObject
 import java.io.*
 import java.net.URL
+import java.util.IdentityHashMap
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.InflaterInputStream
@@ -41,9 +41,21 @@ class SVGAParser(context: Context?) {
         logD("SVGAParser re-initializing with new context.")
         this.mContext = context.applicationContext
         SVGACache.onCreate(context)
-        val lowRam = isLowRamDevice(mContext)
-        setDecodeConcurrency(if (lowRam) 1 else DECODE_THREADS)
-        setMemoryCacheSize(if (lowRam) 6 * 1024 * 1024 else 16 * 1024 * 1024)
+        applyDeviceProfile(context)
+    }
+
+    private var deviceProfileApplied = false
+
+    // 限制并发解码（控制内存峰值）。必须声明在应用设备档位的 init 之前。
+    @Volatile
+    private var decodeSemaphore = Semaphore(2)
+
+    private fun applyDeviceProfile(context: Context) {
+        SVGADeviceProfile.install(context)
+        if (deviceProfileApplied) return
+        deviceProfileApplied = true
+        setDecodeConcurrency(SVGADeviceProfile.decodeConcurrency)
+        setMemoryCacheSize(SVGADeviceProfile.memoryCacheBytes)
     }
 
     @Volatile
@@ -61,20 +73,29 @@ class SVGAParser(context: Context?) {
         fun onPlay(file: List<File>)
     }
 
-    // 缓存大小（字节）。低内存设备在 init 时降到 6MB。
+    // 缓存大小（字节）。拿到 Context 后按设备档位调整。
     private var memoryCacheMaxBytes = 16 * 1024 * 1024
 
     private var memoryCache = newMemoryCache(memoryCacheMaxBytes)
 
+    init {
+        mContext?.let { applyDeviceProfile(it) }
+    }
+
     private fun newMemoryCache(maxBytes: Int) = object : LruCache<String, SVGAVideoEntity>(maxBytes) {
+        // 实体解码后 estimateSize 会变大。放入和移除必须按同一个值记账，
+        // 否则 LruCache 账目变负并抛 IllegalStateException。
+        private val recordedSizes = IdentityHashMap<SVGAVideoEntity, Int>()
+
         override fun sizeOf(key: String, value: SVGAVideoEntity): Int {
-            // 按播放期间的真实峰值记账，不能截断：截断后一份实际几十 MB 的动画
-            // 在账面上只有缓存上限那么大，会被缓存长期留住不释放。
-            return value.estimateSize()
+            synchronized(recordedSizes) {
+                return recordedSizes.getOrPut(value) { value.estimateSize() }
+            }
         }
 
         override fun entryRemoved(evicted: Boolean, key: String, oldValue: SVGAVideoEntity, newValue: SVGAVideoEntity?) {
             if (oldValue !== newValue) {
+                synchronized(recordedSizes) { recordedSizes.remove(oldValue) }
                 oldValue.release()
             }
         }
@@ -85,8 +106,14 @@ class SVGAParser(context: Context?) {
 
     // FileDownloader 支持并发与取消
     class FileDownloader(private val maxConcurrent: Int = 3) {
-        private val client: OkHttpClient = OkHttpClient.Builder().retryOnConnectionFailure(true).build()
-        private val semaphore = Semaphore(maxConcurrent)
+        // 排队交给 OkHttp 的 Dispatcher，调用线程（通常是主线程）不阻塞
+        private val client: OkHttpClient = OkHttpClient.Builder()
+            .retryOnConnectionFailure(true)
+            .dispatcher(Dispatcher().apply {
+                maxRequests = maxConcurrent
+                maxRequestsPerHost = maxConcurrent
+            })
+            .build()
         private val runningCalls = ConcurrentHashMap<String, Call>()
 
         /**
@@ -108,14 +135,6 @@ class SVGAParser(context: Context?) {
                 runningCalls[url]?.cancel()
             }
 
-            // 获取信号量，若被中断则回调失败
-            try {
-                semaphore.acquire()
-            } catch (ie: InterruptedException) {
-                onFailure(ie)
-                return null
-            }
-
             val request = Request.Builder().url(url).build()
             val call = client.newCall(request)
             runningCalls[url] = call
@@ -123,9 +142,6 @@ class SVGAParser(context: Context?) {
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     runningCalls.remove(url)
-                    try {
-                        semaphore.release()
-                    } catch (_: Throwable) {}
                     if (!cancelled) {
                         try { cacheFile.delete() } catch (_: Throwable) {}
                         onFailure(e)
@@ -134,9 +150,6 @@ class SVGAParser(context: Context?) {
 
                 override fun onResponse(call: Call, response: Response) {
                     runningCalls.remove(url)
-                    try {
-                        semaphore.release()
-                    } catch (_: Throwable) {}
                     if (cancelled) {
                         try { cacheFile.delete() } catch (_: Throwable) {}
                         return
@@ -203,7 +216,7 @@ class SVGAParser(context: Context?) {
                             task.owner.decodeFileFlow(task)
                         } catch (interrupted: InterruptedException) {
                             break
-                        } catch (error: Exception) {
+                        } catch (error: Throwable) {
                             LogUtils.error("SVGAParser", "decode loop error: ${error.message}")
                         }
                     }
@@ -236,9 +249,6 @@ class SVGAParser(context: Context?) {
         override fun compareTo(other: DecodeTask) = other.priority - priority
     }
 
-    // 限制并发解码（控制内存峰值）
-    private var decodeSemaphore = Semaphore(2)
-
     // 序列化 prepare 的 semaphore
     private val prepareSemaphore = Semaphore(1)
 
@@ -255,6 +265,7 @@ class SVGAParser(context: Context?) {
         reqHeight: Int = 0
     ): (() -> Unit)? {
         logD("decodeFromURL called: ${url.toString()}")
+        mContext?.let { applyDeviceProfile(it) }
         val cacheKey = SVGACache.buildCacheKey(url.toString())
         val cacheFile = SVGACache.buildSvgaFile(cacheKey)
 
@@ -264,7 +275,7 @@ class SVGAParser(context: Context?) {
             return null
         }
 
-        if (SVGACache.isCached(cacheKey)) {
+        if (cacheFile.isFile && cacheFile.length() > 0) {
             logD("Disk cache hit (isCached) for URL: ${url.toString()}, submitting decode task.")
             submitDecodeTask(
                 cacheFile,
@@ -334,6 +345,7 @@ class SVGAParser(context: Context?) {
         reqHeight: Int = 0
     ): (() -> Unit)? {
         logD("decodeFromAssets called (Stable InputStream Path): $assetName")
+        mContext?.let { applyDeviceProfile(it) }
         val context = mContext ?: run {
             logE("Context is null for asset: $assetName")
             postError(callback)
@@ -413,6 +425,7 @@ class SVGAParser(context: Context?) {
             postError(callback)
             return
         }
+        mContext?.let { applyDeviceProfile(it) }
         logD("================ decode $alias from input stream ================")
 
         memoryCache.get(memoryKey(cacheKey, reqWidth, reqHeight))?.let {
@@ -524,9 +537,12 @@ class SVGAParser(context: Context?) {
 
     private fun decodeFileFlow(task: DecodeTask) {
         logD("Starting decodeFileFlow for cacheKey: ${task.cacheKey}. Source: ${if (task.file != null) "File" else if (task.inputStream != null) "Stream" else "None"}")
+        val semaphore = decodeSemaphore
+        var acquired = false
         try {
             // 限制并发解码，减少内存峰值
-            decodeSemaphore.acquire()
+            semaphore.acquire()
+            acquired = true
             val lock = fileLockMap.getOrPut(task.cacheKey) { Any() }
             synchronized(lock) {
                 logD("Acquired lock for cacheKey: ${task.cacheKey}")
@@ -579,6 +595,7 @@ class SVGAParser(context: Context?) {
                     throw e
                 }
 
+                videoItem.decodeImages()
                 logD("Decoding successful for ${task.cacheKey}. Putting into memory cache.")
                 // 峰值超过缓存上限的动画直接不进缓存：放进去也记不下真实占用，
                 // 只会把几十 MB 的 Bitmap 钉在内存里，直到下一次淘汰才释放。
@@ -603,9 +620,12 @@ class SVGAParser(context: Context?) {
             logE("decodeFileFlow failed for ${task.cacheKey}: ${e.message}")
             task.file?.delete()
             postError(task.callback)
+        } catch (e: OutOfMemoryError) {
+            logE("decodeFileFlow ran out of memory for ${task.cacheKey}: ${e.message}")
+            postError(task.callback)
         } finally {
             try {
-                decodeSemaphore.release()
+                if (acquired) semaphore.release()
             } catch (t: Throwable) {
                 // ignore
             }
@@ -825,11 +845,6 @@ class SVGAParser(context: Context?) {
         }
         previous.evictAll()
         logD("setMemoryCacheSize: $bytes")
-    }
-
-    private fun isLowRamDevice(context: Context?): Boolean {
-        val manager = context?.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        return manager?.isLowRamDevice == true
     }
 
     private fun logD(msg: String) {
